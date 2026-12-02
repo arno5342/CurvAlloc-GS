@@ -98,10 +98,6 @@ class Scene:
             self.gaussians.set_level(points, self.train_cameras, self.resolution_scales, args.dist_ratio, args.init_level, args.levels)
             self.gaussians.create_from_pcd(points, self.cameras_extent, logger)
 
-        geometry_ply = os.path.join(self.model_path, 'point_cloud',
-                                   'iteration_' + str(self.loaded_iter), 'point_cloud.ply') if self.loaded_iter else None
-        self.gaussians.configure_geometry(args, geometry_ply)
-
     def save_ply(self, pcd, ratio, path):
         points = torch.tensor(pcd.points[::ratio]).float().cuda()
         colors = torch.tensor(pcd.colors[::ratio]).float().cuda()

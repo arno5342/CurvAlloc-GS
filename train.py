@@ -13,9 +13,11 @@ import os
 import numpy as np
 
 import subprocess
-cmd = 'nvidia-smi -q -d Memory |grep -A4 GPU|grep Used'
-result = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE).stdout.decode().split('\n')
-os.environ['CUDA_VISIBLE_DEVICES']=str(np.argmin([int(x.split()[2]) for x in result[:-1]]))
+# Honor launcher GPU selection before LPIPS initializes CUDA.
+if 'CUDA_VISIBLE_DEVICES' not in os.environ:
+    cmd = 'nvidia-smi -q -d Memory |grep -A4 GPU|grep Used'
+    result = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE).stdout.decode().split('\n')
+    os.environ['CUDA_VISIBLE_DEVICES']=str(np.argmin([int(x.split()[2]) for x in result[:-1]]))
 
 os.system('echo $CUDA_VISIBLE_DEVICES')
 
@@ -33,6 +35,7 @@ import torchvision.transforms.functional as tf
 import lpips
 from random import randint
 from utils.loss_utils import l1_loss, ssim
+from utils.plane_constraint import PlaneConstraint
 from gaussian_renderer import prefilter_voxel, render, network_gui
 import sys
 from scene import Scene, GaussianModel
@@ -42,7 +45,6 @@ from tqdm import tqdm
 from utils.image_utils import psnr
 from argparse import ArgumentParser, Namespace
 from arguments import ModelParams, PipelineParams, OptimizationParams
-from utils.geometry_adaptive import update_geometry
 
 # torch.set_num_threads(32)
 lpips_fn = lpips.LPIPS(net='vgg').to('cuda')
@@ -78,7 +80,26 @@ def saveRuntimeCode(dst: str) -> None:
     print('Backup Finished!')
 
 
+@torch.no_grad()
+def invalid_training_gradients(loss, optimizer, screen_grad=None):
+    names = ["loss"]
+    checks = [torch.isfinite(loss.detach())]
+    for group in optimizer.param_groups:
+        for param in group["params"]:
+            if param.grad is not None:
+                names.append(group["name"])
+                checks.append(torch.isfinite(param.grad).all())
+    if screen_grad is not None:
+        names.append("viewspace_points")
+        checks.append(torch.isfinite(screen_grad).all())
+    flags = torch.stack(checks)
+    if flags.all().item():
+        return []
+    return sorted({name for name, valid in zip(names, flags.tolist()) if not valid})
+
+
 def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from, wandb=None, logger=None, ply_path=None):
+    plane_constraint = PlaneConstraint(opt)
     first_iter = 0
     tb_writer = prepare_output_and_logger(dataset)
     gaussians = GaussianModel(
@@ -90,12 +111,13 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
     gaussians.training_setup(opt)
     gaussians.set_coarse_interval(opt.coarse_iter, opt.coarse_factor)
     if checkpoint:
-        (model_params, first_iter) = torch.load(checkpoint, weights_only=False)
+        (model_params, first_iter) = torch.load(checkpoint)
         gaussians.restore(model_params, opt)
 
     iter_start = torch.cuda.Event(enable_timing = True)
     iter_end = torch.cuda.Event(enable_timing = True)
 
+    skipped_updates = 0
     viewpoint_stack = None
     ema_loss_for_log = 0.0
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
@@ -128,14 +150,6 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
         else:
             bg_color = [0.0, 0.0, 0.0]
         background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
-
-        geometry_report = update_geometry(scene, pipe, background, iteration, render, prefilter_voxel)
-        if geometry_report is not None:
-            if logger is not None:
-                logger.info('[ITER %d] Geometry %s', iteration, geometry_report)
-            if tb_writer is not None:
-                for key, value in geometry_report.items():
-                    tb_writer.add_scalar('geometry/' + key, value, iteration)
         
         # Pick a random Camera
         if not viewpoint_stack:
@@ -149,7 +163,12 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
         gaussians.set_anchor_mask(viewpoint_cam.camera_center, iteration, viewpoint_cam.resolution_scale)
         voxel_visible_mask = prefilter_voxel(viewpoint_cam, gaussians, pipe, background)
         retain_grad = (iteration < opt.update_until and iteration >= 0)
-        render_pkg = render(viewpoint_cam, gaussians, pipe, background, visible_mask=voxel_visible_mask, retain_grad=retain_grad)
+        need_plane_depth = plane_constraint.needs_depth(iteration)
+        render_pkg = render(viewpoint_cam, gaussians, pipe, background,
+                            visible_mask=voxel_visible_mask, retain_grad=retain_grad,
+                            render_depth=need_plane_depth, detach_depth=True)
+        if need_plane_depth:
+            plane_constraint.update(render_pkg, viewpoint_cam, iteration)
         
         image, viewspace_point_tensor, visibility_filter, offset_selection_mask, radii, scaling, opacity = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["selection_mask"], render_pkg["radii"], render_pkg["scaling"], render_pkg["neural_opacity"]
 
@@ -163,13 +182,44 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
             scaling_reg = torch.tensor(0.0, device="cuda")
         loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * ssim_loss + 0.01*scaling_reg
 
+        distance_due, normal_due = plane_constraint.scheduled_losses(iteration)
+        if distance_due or normal_due:
+            plane_loss, plane_normal_loss, plane_stats = plane_constraint.loss_components(
+                render_pkg, gaussians, voxel_visible_mask, distance_due=distance_due, normal_due=normal_due)
+            loss = loss + opt.lambda_plane * plane_loss + opt.lambda_plane_normal * plane_normal_loss
+            if tb_writer:
+                if distance_due:
+                    tb_writer.add_scalar('plane/loss', plane_loss.item(), iteration)
+                if normal_due:
+                    tb_writer.add_scalar('plane/normal_loss', plane_normal_loss.item(), iteration)
+                for key, value in plane_stats.items():
+                    tb_writer.add_scalar('plane/' + key, value, iteration)
+            if iteration % opt.plane_refresh_interval == 0 and logger:
+                logger.info('[ITER %d] plane loss %.6g, matched anchors %d, gaussians %d, patches %d, normal loss %.6g, normal gaussians %d, normal angle %.3f deg, distance_due=%d normal_due=%d',
+                            iteration, plane_loss.item(), plane_stats['anchors'],
+                            plane_stats['gaussians'], plane_stats['patches'], plane_normal_loss.item(),
+                            plane_stats['normal_gaussians'], plane_stats['normal_angle_deg'], distance_due, normal_due)
         loss.backward()
+        invalid = invalid_training_gradients(
+            loss, gaussians.optimizer, viewspace_point_tensor.grad if retain_grad else None)
+        if invalid:
+            skipped_updates += 1
+            gaussians.optimizer.zero_grad(set_to_none=True)
+            logger.warning(
+                "[ITER %d] Skipped invalid update: camera=%s groups=%s total=%g "
+                "l1=%g dssim=%g scale=%g plane_distance=%s plane_normal=%s",
+                iteration, viewpoint_cam.image_name, ",".join(invalid), loss.item(),
+                Ll1.item(), ssim_loss.item(), scaling_reg.item(),
+                plane_loss.item() if distance_due else None,
+                plane_normal_loss.item() if normal_due else None)
+
         
         iter_end.record()
 
         with torch.no_grad():
             # Progress bar
-            ema_loss_for_log = 0.4 * loss.item() + 0.6 * ema_loss_for_log
+            if not invalid:
+                ema_loss_for_log = 0.4 * loss.item() + 0.6 * ema_loss_for_log
 
             if iteration % 10 == 0:
                 progress_bar.set_postfix({"Loss": f"{ema_loss_for_log:.{7}f}"})
@@ -184,7 +234,7 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
                 scene.save(iteration)
             
             # densification
-            if iteration < opt.update_until and iteration > opt.start_stat:
+            if not invalid and opt.start_stat < iteration < opt.update_until:
                 # add statis
                 gaussians.training_statis(viewspace_point_tensor, opacity, visibility_filter, offset_selection_mask, voxel_visible_mask)
                 
@@ -207,12 +257,15 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
                 torch.cuda.empty_cache()
                     
             # Optimizer step
-            if iteration < opt.iterations:
+            if not invalid and iteration < opt.iterations:
                 gaussians.optimizer.step()
                 gaussians.optimizer.zero_grad(set_to_none = True)
             if (iteration in checkpoint_iterations):
                 logger.info("\n[ITER {}] Saving Checkpoint".format(iteration))
                 torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt" + str(iteration) + ".pth")
+
+    logger.info("Iterations with invalid gradients or loss: %d", skipped_updates)
+
 
 def prepare_output_and_logger(args):    
     if not args.model_path:

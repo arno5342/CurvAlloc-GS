@@ -12,8 +12,6 @@
 from argparse import ArgumentParser, Namespace
 import sys
 import os
-from dataclasses import fields
-from utils.geometry_adaptive import GeometryConfig
 
 class GroupParams:
     pass
@@ -85,10 +83,6 @@ class ModelParams(ParamGroup):
         self.init_level = -1 # -1(adaptive) or 0 ~ levels-1
         self.extra_ratio = 0.25
         self.extra_up = 0.01
-
-        for field in fields(GeometryConfig):
-            name = "geometry_adaptive" if field.name == "enabled" else "geometry_" + field.name
-            setattr(self, name, field.default)
         
         super().__init__(parser, "Loading Parameters", sentinel)
 
@@ -153,6 +147,17 @@ class OptimizationParams(ParamGroup):
 
         self.percent_dense = 0.01
         self.lambda_dssim = 0.2
+        self.lambda_plane = 0.0
+        self.lambda_plane_normal = 0.0
+        self.plane_loss_start = 1
+        self.plane_loss_interval = 1
+        self.plane_distance_interval = 1
+        self.plane_normal_interval = 1
+        self.plane_refresh_interval = 200
+        self.plane_loss_window = 15
+        self.plane_sample_stride = 16
+        self.plane_max_patches = 512
+        self.plane_cache_views = 4
         
         # for anchor densification
         self.start_stat = 500
@@ -168,6 +173,8 @@ class OptimizationParams(ParamGroup):
         self.densify_grad_threshold = 0.0002
 
         super().__init__(parser, "Optimization Parameters")
+        # Register as integers above; omitted overrides inherit the shared interval.
+        parser.set_defaults(plane_distance_interval=None, plane_normal_interval=None)
 
 def get_combined_args(parser : ArgumentParser):
     cmdlne_string = sys.argv[1:]
@@ -187,6 +194,8 @@ def get_combined_args(parser : ArgumentParser):
 
     merged_dict = vars(args_cfgfile).copy()
     for k,v in vars(args_cmdline).items():
-        if v != None:
+        # Preserve saved values for unset CLI options, but keep newly added
+        # optional arguments present even when their default is None.
+        if v is not None or k not in merged_dict:
             merged_dict[k] = v
     return Namespace(**merged_dict)

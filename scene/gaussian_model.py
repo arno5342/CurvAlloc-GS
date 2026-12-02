@@ -26,8 +26,6 @@ from utils.general_utils import strip_symmetric, build_scaling_rotation
 from scene.embedding import Embedding
 from einops import repeat
 import math
-from pathlib import Path
-from utils.geometry_adaptive import GeometryConfig, GeometryState
     
 class GaussianModel:
 
@@ -91,7 +89,6 @@ class GaussianModel:
         self.end_step = 0
 
         self._anchor = torch.empty(0)
-        self.geometry = None
         self._level = torch.empty(0)
         self._offset = torch.empty(0)
         self._anchor_feat = torch.empty(0)
@@ -133,7 +130,7 @@ class GaussianModel:
         self.mlp_cov = nn.Sequential(
                 nn.Linear(self.feat_dim+self.view_dim+self.cov_dist_dim+self.level_dim, self.feat_dim),
                 nn.ReLU(True),
-                nn.Linear(self.feat_dim, 7*self.n_offsets),
+                nn.Linear(self.feat_dim, 6*self.n_offsets),
             ).cuda()
         
         self.mlp_color = nn.Sequential(
@@ -142,18 +139,6 @@ class GaussianModel:
                 nn.Linear(self.feat_dim, 3*self.n_offsets),
                 nn.Sigmoid()
             ).cuda()
-
-    def configure_geometry(self, args, ply_path=None):
-        config = GeometryConfig.from_args(args)
-        cache = Path(ply_path).with_suffix('.geometry.pt') if ply_path else None
-        if cache is not None and cache.exists():
-            self.geometry = GeometryState.load(cache, self.get_anchor, self.n_offsets)
-        elif config.enabled:
-            self.geometry = GeometryState(config, self.get_anchor, self.n_offsets)
-            if ply_path:
-                raise ValueError('Geometry enabled but checkpoint has no geometry cache: ' + str(cache))
-        else:
-            self.geometry = None
 
     def eval(self):
         self.mlp_opacity.eval()
@@ -174,41 +159,34 @@ class GaussianModel:
             self.embedding_appearance.train()
 
     def capture(self):
-        tensor_names = ('_anchor', '_level', '_extra_level', '_offset', '_anchor_feat',
-                        '_scaling', '_rotation', '_opacity', 'opacity_accum',
-                        'offset_gradient_accum', 'offset_denom', 'anchor_demon')
-        module_names = ('mlp_opacity', 'mlp_cov', 'mlp_color', 'mlp_feature_bank', 'embedding_appearance')
-        metadata = ('voxel_size', 'standard_dist', 'spatial_lr_scale', 'init_pos', 'levels',
-                    'init_level', 'cam_infos', 'coarse_intervals')
-        return {'format_version': 2,
-                'tensors': {name: getattr(self, name).detach() for name in tensor_names if hasattr(self, name)},
-                'modules': {name: getattr(self, name).state_dict() for name in module_names if getattr(self, name, None) is not None},
-                'metadata': {name: getattr(self, name) for name in metadata if hasattr(self, name)},
-                'optimizer': self.optimizer.state_dict(),
-                'geometry': self.geometry.payload(self.get_anchor) if self.geometry is not None else None}
+        return (
+            self._anchor,
+            self._level,
+            self._offset,
+            self._local,
+            self._scaling,
+            self._rotation,
+            self._opacity,
+            self.denom,
+            self.optimizer.state_dict(),
+            self.spatial_lr_scale,
+        )
     
     def restore(self, model_args, training_args):
-        if not isinstance(model_args, dict) or model_args.get('format_version') != 2:
-            raise ValueError('Unsupported legacy training checkpoint; load its PLY/MLP export instead.')
-        device = self._anchor.device
-        parameters = ('_anchor', '_offset', '_anchor_feat', '_scaling', '_rotation', '_opacity')
-        for name, value in model_args['metadata'].items():
-            setattr(self, name, value.to(device) if torch.is_tensor(value) else value)
-        for name, value in model_args['tensors'].items():
-            value = value.to(device)
-            setattr(self, name, nn.Parameter(value.requires_grad_(True)) if name in parameters else value)
-        for name, state in model_args['modules'].items():
-            getattr(self, name).load_state_dict(state)
+        (self.active_sh_degree, 
+        self._anchor, 
+        self._level,
+        self._offset,
+        self._local,
+        self._scaling, 
+        self._rotation, 
+        self._opacity,
+        denom,
+        opt_dict, 
+        self.spatial_lr_scale) = model_args
         self.training_setup(training_args)
-        for name in ('opacity_accum', 'offset_gradient_accum', 'offset_denom', 'anchor_demon'):
-            if name in model_args['tensors']:
-                setattr(self, name, model_args['tensors'][name].to(device))
-        self.optimizer.load_state_dict(model_args['optimizer'])
-        self._anchor_mask = torch.ones(len(self._anchor), dtype=torch.bool, device=device)
-        if model_args['geometry'] is not None:
-            self.geometry = GeometryState.from_payload(model_args['geometry'], self.get_anchor, self.n_offsets)
-        elif self.geometry is not None:
-            self.geometry = GeometryState(self.geometry.cfg, self.get_anchor, self.n_offsets)
+        self.denom = denom
+        self.optimizer.load_state_dict(opt_dict)
 
     @property
     def get_appearance(self):
@@ -356,7 +334,7 @@ class GaussianModel:
         offsets = torch.zeros((self.positions.shape[0], self.n_offsets, 3)).float().cuda()
         anchors_feat = torch.zeros((self.positions.shape[0], self.feat_dim)).float().cuda()
         dist2 = torch.clamp_min(distCUDA2(self.positions).float().cuda(), 0.0000001)
-        scales = torch.log(torch.sqrt(dist2))[...,None].repeat(1, 6)
+        scales = torch.log(torch.sqrt(dist2))[...,None].repeat(1, 5)
         rots = torch.zeros((self.positions.shape[0], 4), device="cuda")
         rots[:, 0] = 1
         opacities = inverse_sigmoid(0.1 * torch.ones((self.positions.shape[0], 1), dtype=torch.float, device="cuda"))
@@ -552,11 +530,6 @@ class GaussianModel:
         elements[:] = list(map(tuple, attributes))
         el = PlyElement.describe(elements, 'vertex')
         PlyData([el]).write(path)
-        cache = Path(path).with_suffix('.geometry.pt')
-        if self.geometry is not None and self.geometry.cfg.enabled:
-            self.geometry.save(cache, self.get_anchor)
-        elif cache.exists():
-            cache.unlink()
 
     def plot_levels(self):
         for level in range(self.levels):
@@ -579,6 +552,8 @@ class GaussianModel:
 
         scale_names = [p.name for p in plydata.elements[0].properties if p.name.startswith("scale_")]
         scale_names = sorted(scale_names, key = lambda x: int(x.split('_')[-1]))
+        if len(scale_names) != 5:
+            raise ValueError("Expected a plainoctree2dgs checkpoint with three offset scales and two disk radii")
         scales = np.zeros((anchor.shape[0], len(scale_names)))
         for idx, attr_name in enumerate(scale_names):
             scales[:, idx] = np.asarray(plydata.elements[0][attr_name]).astype(np.float32)
@@ -717,9 +692,6 @@ class GaussianModel:
     def prune_anchor(self,mask):
         valid_points_mask = ~mask
 
-        if self.geometry is not None:
-            self.geometry.prune(valid_points_mask)
-
         optimizable_tensors = self._prune_anchor_optimizer(valid_points_mask)
 
         self._anchor = optimizable_tensors["anchor"]
@@ -777,17 +749,7 @@ class GaussianModel:
             if ~self.progressive or iteration > self.coarse_intervals[-1]:
                 self._extra_level += extra_up * candidate_extra_mask.float()    
 
-            growth_offsets = self._offset * self.get_scaling[:,:3].unsqueeze(dim=1)
-            if self.geometry is not None and self.geometry.active:
-                # Use the same spatial constraints during growth as during rendering.
-                # A growth candidate's gradient ranks its offsets for the count budget.
-                priorities = torch.zeros((len(self.get_anchor), self.n_offsets), device=growth_offsets.device)
-                priorities[:init_length] = grads.reshape(init_length, self.n_offsets) + 1e-12
-                all_visible = torch.ones(len(self.get_anchor), dtype=torch.bool, device=growth_offsets.device)
-                admitted, growth_offsets = self.geometry.generation(priorities, growth_offsets, all_visible)
-                candidate_mask &= admitted.flatten() > 0
-                candidate_ds_mask &= admitted.flatten() > 0
-            all_xyz = self.get_anchor.unsqueeze(dim=1) + growth_offsets
+            all_xyz = self.get_anchor.unsqueeze(dim=1) + self._offset * self.get_scaling[:,:3].unsqueeze(dim=1)
 
             grid_coords = torch.round((self.get_anchor[level_mask]-self.init_pos)/cur_size).int()
             selected_xyz = all_xyz.view([-1, 3])[candidate_mask]
@@ -838,8 +800,8 @@ class GaussianModel:
                 new_feat_ds = torch.zeros([candidate_anchor_ds.shape[0], self.feat_dim], dtype=torch.float, device='cuda')
                 new_feat = torch.cat([new_feat, new_feat_ds], dim=0)
                 
-                new_scaling = torch.ones_like(candidate_anchor).repeat([1,2]).float().cuda()*cur_size # *0.05
-                new_scaling_ds = torch.ones_like(candidate_anchor_ds).repeat([1,2]).float().cuda()*ds_size # *0.05
+                new_scaling = candidate_anchor.new_ones((len(candidate_anchor), 5))*cur_size # *0.05
+                new_scaling_ds = candidate_anchor_ds.new_ones((len(candidate_anchor_ds), 5))*ds_size # *0.05
                 new_scaling = torch.cat([new_scaling, new_scaling_ds], dim=0)
                 new_scaling = torch.log(new_scaling)
                 
@@ -888,8 +850,6 @@ class GaussianModel:
                 self._opacity = optimizable_tensors["opacity"]
                 self._level = torch.cat([self._level, new_level], dim=0)
                 self._extra_level = torch.cat([self._extra_level, new_extra_level], dim=0)
-                if self.geometry is not None:
-                    self.geometry.grow(new_anchor.shape[0])
 
     def adjust_anchor(self, iteration, check_interval=100, success_threshold=0.8, grad_threshold=0.0002, update_ratio=0.5, extra_ratio=4.0, extra_up=0.25, min_opacity=0.005):
         # # adding anchors

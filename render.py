@@ -10,15 +10,16 @@
 #
 import os
 from os import makedirs
-import torch
 import numpy as np
 
 import subprocess
-cmd = 'nvidia-smi -q -d Memory |grep -A4 GPU|grep Used'
-result = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE).stdout.decode().split('\n')
-os.environ['CUDA_VISIBLE_DEVICES']=str(np.argmin([int(x.split()[2]) for x in result[:-1]]))
+if "CUDA_VISIBLE_DEVICES" not in os.environ:
+    result = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"], text=True)
+    cards = [tuple(map(int, row.split(","))) for row in result.splitlines()]
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(min(cards, key=lambda card: card[1])[0])
 
-os.system('echo $CUDA_VISIBLE_DEVICES')
+import torch
 
 from scene import Scene
 import json

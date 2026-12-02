@@ -1,0 +1,21 @@
+Source: https://github.com/wangm-buaa/Urban-GS
+Commit: 19a51d7875e22653043472ab5adf36c1910f1bf5
+Directory: submodules/gsplat-urbangs
+
+Vendored: gsplat/, setup.py, MANIFEST.in, LICENSE.
+Not copied: examples, paper assets, documentation, profiling or city training code.
+The missing GLM headers were supplied from this project's existing rasterizer
+dependency, preserving the GLM license. This is a build dependency, not CAP logic.
+
+Local runtime correction:
+gsplat/cuda/csrc/rasterize_to_pixels_bwd.cu, shared_mem allocation:
+  before: sizeof(vec3<float>) + sizeof(float) * COLOR_DIM
+  after:  sizeof(vec3<float>) + sizeof(float) * (1 + COLOR_DIM)
+The kernel already stores gs_masks_batch[block_size] before rgbs_batch. Upstream
+omits this buffer from its launch allocation. Real CUDA backward on 196 splats
+triggered an illegal memory access. The correction reserves the existing mask
+buffer; it does not change alpha, contribution, loss or gradient equations.
+
+CAP Python code is ported from the same commit's scene/lod_model_mask.py,
+scene/basic_model.py and train.py. The existing project retains their research
+license headers; the source project's LICENSE.md is included as URBAN_LICENSE.md.

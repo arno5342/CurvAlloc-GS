@@ -13,20 +13,20 @@ import os
 import numpy as np
 
 import subprocess
-cmd = 'nvidia-smi -q -d Memory |grep -A4 GPU|grep Used'
-result = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE).stdout.decode().split('\n')
-os.environ['CUDA_VISIBLE_DEVICES']=str(np.argmin([int(x.split()[2]) for x in result[:-1]]))
-
-os.system('echo $CUDA_VISIBLE_DEVICES')
+if "CUDA_VISIBLE_DEVICES" not in os.environ:
+    result = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"], text=True)
+    cards = [tuple(map(int, row.split(","))) for row in result.splitlines()]
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(min(cards, key=lambda card: card[1])[0])
 
 
 import torch
 import torchvision
 import json
+import random
 import wandb
 import time
 from os import makedirs
-import shutil
 from pathlib import Path
 from PIL import Image
 import torchvision.transforms.functional as tf
@@ -43,6 +43,8 @@ from utils.image_utils import psnr
 from argparse import ArgumentParser, Namespace
 from arguments import ModelParams, PipelineParams, OptimizationParams
 from utils.geometry_adaptive import update_geometry
+from utils.hico_dngc import compute_batched_geo_loss, geometric_regularization
+from gaussian_renderer.hico import merge_screen_statistics
 
 # torch.set_num_threads(32)
 lpips_fn = lpips.LPIPS(net='vgg').to('cuda')
@@ -56,26 +58,18 @@ except ImportError:
     print("not found tf board")
 
 def saveRuntimeCode(dst: str) -> None:
-    additionalIgnorePatterns = ['.git', '.gitignore']
-    ignorePatterns = set()
-    ROOT = '.'
-    with open(os.path.join(ROOT, '.gitignore')) as gitIgnoreFile:
-        for line in gitIgnoreFile:
-            if not line.startswith('#'):
-                if line.endswith('\n'):
-                    line = line[:-1]
-                if line.endswith('/'):
-                    line = line[:-1]
-                ignorePatterns.add(line)
-    ignorePatterns = list(ignorePatterns)
-    for additionalPattern in additionalIgnorePatterns:
-        ignorePatterns.append(additionalPattern)
-
-    log_dir = Path(__file__).resolve().parent
-
-    shutil.copytree(log_dir, dst, ignore=shutil.ignore_patterns(*ignorePatterns))
-    
-    print('Backup Finished!')
+    import subprocess
+    source = Path(__file__).resolve().parent
+    manifest = source.parent / 'code_git.json'
+    if manifest.exists():
+        saved = json.loads(manifest.read_text())
+        record = {key: saved[key] for key in ('repository', 'commit', 'ref')}
+    else:
+        record = {'repository': str(source),
+                  'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip(),
+                  'dirty': bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=source, text=True).strip())}
+    (Path(dst).parent / 'source_version.json').write_text(json.dumps(record, indent=2)+'\n')
+    print('Git source version recorded; no per-run backup copy.')
 
 
 def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from, wandb=None, logger=None, ply_path=None):
@@ -89,18 +83,36 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
     scene = Scene(dataset, gaussians, ply_path=ply_path, shuffle=False, logger=logger, resolution_scales=dataset.resolution_scales)
     gaussians.training_setup(opt)
     gaussians.set_coarse_interval(opt.coarse_iter, opt.coarse_factor)
+    viewpoint_stack = None
     if checkpoint:
         (model_params, first_iter) = torch.load(checkpoint, weights_only=False)
         gaussians.restore(model_params, opt)
+        state = model_params.get('training_state')
+        if state is not None:
+            random.setstate(state['python_rng'])
+            np.random.set_state(state['numpy_rng'])
+            cameras = scene.getTrainCameras()
+            viewpoint_stack = [cameras[i] for i in state['camera_stack']]
 
     iter_start = torch.cuda.Event(enable_timing = True)
     iter_end = torch.cuda.Event(enable_timing = True)
 
-    viewpoint_stack = None
     ema_loss_for_log = 0.0
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
+    torch.cuda.reset_peak_memory_stats()
+    training_started = time.monotonic()
     first_iter += 1
     for iteration in range(first_iter, opt.iterations + 1):        
+        cap_phase_changed = gaussians.update_cap_phase(iteration)
+        if cap_phase_changed:
+            logger.info('[ITER %d] CAP refinement starts: anchors=%d; masks=1; CAP loss/statistics/pruning off',
+                        iteration, gaussians.cap_frozen_anchor_count)
+        if gaussians.cap_frozen and (iteration == first_iter or cap_phase_changed):
+            with open(os.path.join(scene.model_path, 'cap_refinement.json'), 'w') as stream:
+                json.dump({'cap_stop': opt.cap_stop, 'start_iteration': opt.cap_stop + 1,
+                           'anchor_count': gaussians.cap_frozen_anchor_count,
+                           'mask_sampling': False, 'cap_loss': False, 'cap_pruning': False}, stream, indent=2)
+        cap_active = gaussians.cap_enabled and not gaussians.cap_frozen
         # network gui not available in octree-gs yet
         if network_gui.conn == None:
             network_gui.try_connect()
@@ -148,8 +160,10 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
         
         gaussians.set_anchor_mask(viewpoint_cam.camera_center, iteration, viewpoint_cam.resolution_scale)
         voxel_visible_mask = prefilter_voxel(viewpoint_cam, gaussians, pipe, background)
-        retain_grad = (iteration < opt.update_until and iteration >= 0)
-        render_pkg = render(viewpoint_cam, gaussians, pipe, background, visible_mask=voxel_visible_mask, retain_grad=retain_grad)
+        retain_grad = (iteration < opt.update_until and iteration >= 0) or cap_active
+        dngc_active = opt.dngc and iteration > opt.dngc_from
+        render_pkg = render(viewpoint_cam, gaussians, pipe, background, visible_mask=voxel_visible_mask,
+                            retain_grad=retain_grad, dngc=dngc_active)
         
         image, viewspace_point_tensor, visibility_filter, offset_selection_mask, radii, scaling, opacity = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["selection_mask"], render_pkg["radii"], render_pkg["scaling"], render_pkg["neural_opacity"]
 
@@ -162,8 +176,60 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
         else:
             scaling_reg = torch.tensor(0.0, device="cuda")
         loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * ssim_loss + 0.01*scaling_reg
+        if gaussians.geometry is not None and gaussians.geometry.cfg.flat:
+            loss = loss + getattr(gaussians, '_shape_loss', loss.new_zeros(()))
+        mask_loss = None
+        if cap_active and opt.cap_start < iteration < opt.iterations:
+            mask_loss = gaussians.cap_loss(opt)
+            loss = loss + opt.lambda_mask * mask_loss
+
+        geometry_package = render_pkg.get('dngc')
+        if geometry_package is not None:
+            geo_loss = compute_batched_geo_loss([geometry_package['render']], [geometry_package], None,
+                iteration, opt.dngc_from, opt.dngc_warmup,
+                opt.dngc_lambda_nc, opt.dngc_lambda_ns, opt.dngc_lambda_ds)
+            if geo_loss is None or not torch.isfinite(geo_loss):
+                raise RuntimeError('DNGC loss is missing or nonfinite')
+            loss = loss + geo_loss
 
         loss.backward()
+
+        if hasattr(gaussians, '_shape_metrics') and iteration % 100 == 0:
+            if not hasattr(gaussians, 'shape_audit'):
+                gaussians.shape_audit = {'checks': 0}
+            audit = gaussians.shape_audit
+            audit['checks'] += 1
+            for key, value in gaussians._shape_metrics.items():
+                audit[key + '_sum'] = audit.get(key + '_sum', 0.) + value
+            logger.info('[ITER %d] Shape %s', iteration, gaussians._shape_metrics)
+
+        if geometry_package is not None:
+            if retain_grad:
+                merge_screen_statistics(render_pkg)
+            if iteration % 100 == 0:
+                with torch.no_grad():
+                    progress = min((iteration-opt.dngc_from)/max(opt.dngc_warmup, 1.), 1.)
+                    _, terms = geometric_regularization(
+                        geometry_package['rendered_normal'], geometry_package['depth_normal'],
+                        geometry_package['rendered_distance'], geometry_package['render'],
+                        geometry_package['rendered_alpha'], opt.dngc_lambda_nc*progress,
+                        opt.dngc_lambda_ns*progress, opt.dngc_lambda_ds*progress)
+                    grad = geometry_package['viewspace_points'].grad
+                    if grad is None or not torch.isfinite(grad).all():
+                        raise RuntimeError('DNGC gradient is missing or nonfinite')
+                    audit = gaussians.dngc_audit
+                    audit['checks'] = audit.get('checks', 0) + 1
+                    audit['nonzero_gradient_checks'] = audit.get('nonzero_gradient_checks', 0) + int(grad.abs().sum() > 0)
+                    for name, value in terms.items():
+                        audit[name+'_sum'] = audit.get(name+'_sum', 0.) + float(value)
+                    logger.info('[ITER %d] DNGC %s', iteration, {k: float(v) for k, v in terms.items()})
+
+        if gaussians.clca_enabled and iteration % 100 == 0:
+            grad = sum(float(p.grad.abs().sum()) for p in gaussians.mlp_context.parameters() if p.grad is not None)
+            audit = gaussians.clca_audit
+            audit['gradient_checks'] = audit.get('gradient_checks', 0) + 1
+            audit['nonzero_gradient_checks'] = audit.get('nonzero_gradient_checks', 0) + int(grad > 0)
+            audit['gradient_abs_sum'] = audit.get('gradient_abs_sum', 0.) + grad
         
         iter_end.record()
 
@@ -178,15 +244,30 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
                 progress_bar.close()
 
             # Log and save
-            training_report(tb_writer, dataset_name, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background), wandb, logger)
-            if (iteration in saving_iterations):
+            if not gaussians.cap_enabled:
+                training_report(tb_writer, dataset_name, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background), wandb, logger)
+            if (iteration in saving_iterations) and not gaussians.cap_enabled:
                 logger.info("\n[ITER {}] Saving Gaussians".format(iteration))
                 scene.save(iteration)
+
+            if cap_active and opt.start_stat < iteration < opt.iterations:
+                gaussians.update_cap_statistics(render_pkg)
+                if iteration % 100 == 0:
+                    mask_grad = gaussians._anchor_mask_score_base.grad
+                    report = {'loss': float(mask_loss) if mask_loss is not None else 0.,
+                              'logit_grad': float(mask_grad.abs().mean()) if mask_grad is not None else 0.,
+                              'keep_probability': float(gaussians._anchor_mask_score_base.softmax(-1)[:, 0].mean()),
+                              'observed_anchors': int((gaussians.anchor_demon_grad > 10).sum())}
+                    if logger is not None:
+                        logger.info('[ITER %d] CAP %s', iteration, report)
+                    if tb_writer is not None:
+                        for key, value in report.items():
+                            tb_writer.add_scalar('cap/' + key, value, iteration)
             
             # densification
             if iteration < opt.update_until and iteration > opt.start_stat:
                 # add statis
-                gaussians.training_statis(viewspace_point_tensor, opacity, visibility_filter, offset_selection_mask, voxel_visible_mask)
+                gaussians.training_statis(viewspace_point_tensor, opacity, visibility_filter, offset_selection_mask, voxel_visible_mask, render_pkg.get('gradient_scale'))
                 
                 # densification
                 if opt.update_anchor and iteration > opt.update_from and iteration % opt.update_interval == 0:
@@ -205,14 +286,85 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
                 del gaussians.offset_gradient_accum
                 del gaussians.offset_denom
                 torch.cuda.empty_cache()
+
+            if cap_active:
+                cap_report = {}
+                if (opt.update_anchor and max(opt.start_stat, opt.update_from) < iteration < opt.update_until
+                        and iteration % opt.cap_growing_interval == 0):
+                    cap_report['mask_pruned'] = gaussians.prune_with_gs_mask()
+                if iteration > opt.start_stat and iteration % opt.cap_refresh_interval == 0:
+                    gaussians.reset_weight_max()
+                    for camera in scene.getTrainCameras():
+                        # Urban's sweep uses distance LOD without the training warmup cutoff.
+                        gaussians.set_anchor_mask_perlevel(camera.camera_center, camera.resolution_scale, gaussians.levels - 1)
+                        visible = prefilter_voxel(camera, gaussians, pipe, background)
+                        package = render(camera, gaussians, pipe, background, visible_mask=visible, cap_sample=True)
+                        gaussians.update_cap_statistics(package, with_grad=False)
+                    prune_mask = gaussians.weights_max_scaled.reshape(-1, gaussians.n_offsets).max(dim=-1)[0] < 10
+                    prune_mask = gaussians.filter_cap_prune(prune_mask, 'near_zero')
+                    cap_report['zero_contribution_pruned'] = int(prune_mask.sum())
+                    gaussians.prune_anchor(prune_mask)
+                if iteration > opt.update_until and iteration % opt.cap_prune_interval == 0:
+                    cap_report['mask_pruned'] = gaussians.prune_with_gs_mask()
+                if cap_report:
+                    cap_report['anchors'] = len(gaussians.get_anchor)
+                    if gaussians.cap_quality_enabled:
+                        cap_report['quality_protected'] = int(gaussians.cap_quality_mask().sum())
+                        cap_report.update({'quality_' + key: value for key, value in gaussians.cap_quality_audit.items()})
+                    if logger is not None:
+                        logger.info('[ITER %d] CAP prune %s', iteration, cap_report)
+                    if tb_writer is not None:
+                        for key, value in cap_report.items():
+                            tb_writer.add_scalar('cap/' + key, value, iteration)
+
+            if gaussians.cap_frozen:
+                if len(gaussians.get_anchor) != gaussians.cap_frozen_anchor_count:
+                    raise RuntimeError('Anchor count changed during CAP refinement')
+                if iteration % 1000 == 0:
+                    logger.info('[ITER %d] CAP refinement: anchors=%d; masks=1; no CAP pruning',
+                                iteration, gaussians.cap_frozen_anchor_count)
                     
             # Optimizer step
             if iteration < opt.iterations:
                 gaussians.optimizer.step()
                 gaussians.optimizer.zero_grad(set_to_none = True)
+            if gaussians.cap_enabled:
+                # Evaluate and export the same physical survivors, including the final CAP event.
+                training_report(tb_writer, dataset_name, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background), wandb, logger)
+                if iteration in saving_iterations:
+                    logger.info("\n[ITER {}] Saving Gaussians".format(iteration))
+                    scene.save(iteration)
             if (iteration in checkpoint_iterations):
                 logger.info("\n[ITER {}] Saving Checkpoint".format(iteration))
-                torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt" + str(iteration) + ".pth")
+                payload = gaussians.capture()
+                if gaussians.cap_enabled or gaussians.clca_enabled or gaussians.dngc_enabled:
+                    camera_ids = {id(camera): i for i, camera in enumerate(scene.getTrainCameras())}
+                    payload['training_state'] = {'python_rng': random.getstate(), 'numpy_rng': np.random.get_state(),
+                                                 'camera_stack': [camera_ids[id(camera)] for camera in viewpoint_stack]}
+                torch.save((payload, iteration), scene.model_path + "/chkpnt" + str(iteration) + ".pth")
+
+    torch.cuda.synchronize()
+    with open(os.path.join(scene.model_path, 'training_resources.json'), 'w') as stream:
+        json.dump(dict(iterations=opt.iterations, training_loop_seconds=time.monotonic()-training_started,
+            peak_allocated_MB=torch.cuda.max_memory_allocated()/1e6,
+            peak_reserved_MB=torch.cuda.max_memory_reserved()/1e6,
+            note='Loop includes periodic validation/saving; excludes final standalone render/eval/export.'), stream, indent=2)
+    if hasattr(gaussians, 'shape_audit'):
+        with open(os.path.join(scene.model_path, 'shape_audit.json'), 'w') as stream:
+            json.dump(dict(iterations=opt.iterations, counters=gaussians.shape_audit), stream, indent=2)
+    if gaussians.dngc_enabled:
+        with open(os.path.join(scene.model_path, 'dngc_audit.json'), 'w') as stream:
+            json.dump(dict(iterations=opt.iterations, config=gaussians.dngc_config,
+                           counters=gaussians.dngc_audit), stream, indent=2)
+    if gaussians.clca_enabled:
+        with open(os.path.join(scene.model_path, 'clca_audit.json'), 'w') as stream:
+            json.dump(dict(iterations=opt.iterations, counters=gaussians.clca_audit), stream, indent=2)
+    if gaussians.cap_quality_enabled:
+        with open(os.path.join(scene.model_path, 'cap_quality_audit.json'), 'w') as stream:
+            json.dump(dict(iterations=opt.iterations, cap_stop=opt.cap_stop,
+                           curvature_threshold=opt.cap_quality_curvature,
+                           photo_threshold=opt.cap_quality_photo,
+                           counters=gaussians.cap_quality_audit), stream, indent=2)
 
 def prepare_output_and_logger(args):    
     if not args.model_path:

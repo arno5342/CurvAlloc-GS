@@ -5,6 +5,7 @@ is fitted only within one depth-connected surface; edge evidence uses all layers
 """
 from dataclasses import dataclass, asdict, fields
 from pathlib import Path
+import hashlib
 import math
 import torch
 
@@ -32,12 +33,27 @@ class GeometryConfig:
     photo_threshold: float = 0.02
     min_offsets: int = 2
     normal_fraction: float = 0.15
+    boundary: bool = False
+    flat: bool = False
+    support_safe: bool = False
+    shape_warmup: int = 5000
+    shape_ramp: int = 5000
+    flat_weight: float = 0.001
+    flat_gain: float = 1.5
+    flat_curvature: float = 0.25
+    flat_eta: float = 0.5
 
     @classmethod
     def from_args(cls, args):
         return cls(**{f.name: getattr(args, 'geometry_adaptive' if f.name == 'enabled' else 'geometry_' + f.name, f.default) for f in fields(cls)})
 
     def validate(self, n_offsets):
+        if self.shape_warmup < 0 or self.shape_ramp <= 0 or self.flat_weight < 0 or self.flat_gain < 1:
+            raise ValueError('Invalid shape controller schedule/weights')
+        if not 0 < self.flat_eta < 1 or not 0 <= self.flat_curvature <= 1:
+            raise ValueError('Invalid normalized shape thresholds')
+        if (self.flat or self.boundary or self.support_safe) and not self.enabled:
+            raise ValueError('Shape controls require geometry_adaptive')
         for key in ('interval', 'views', 'max_anchors', 'chunk', 'min_points', 'min_views'):
             if getattr(self, key) < 1:
                 raise ValueError('geometry_' + key + ' must be positive')
@@ -285,10 +301,14 @@ def sample_depth_patch(camera, depth, alpha, residual, anchor, radius, cfg):
 
 class GeometryState:
     """Per-anchor detached cache. Unknown anchors use the original full capacity."""
+    inference_fields = ('curvature', 'edge', 'photo', 'curvature_proxy', 'radius',
+                        'normal', 'views', 'fit_valid', 'valid', 'view_weight', 'direction', 'bounds')
+
     def __init__(self, cfg, anchor, n_offsets):
         cfg.validate(n_offsets)
         self.cfg, self.n_offsets = cfg, n_offsets
         self.suspended = False
+        self.inference_only = False
         self.cursor = self.view_cursor = self.last_update = 0
         self.data = self.empty(len(anchor), anchor.device)
 
@@ -299,17 +319,24 @@ class GeometryState:
                   'jump': (self.cfg.views,), 'layer': (self.cfg.views,),
                   'view_weight': (self.cfg.views,), 'direction': (self.cfg.views, 3),
                   'bounds': (self.cfg.views, 2)}
-        return {k: torch.zeros((count,)+shape, device=device, dtype=torch.bool if k in ('fit_valid', 'valid') else torch.float32) for k, shape in shapes.items()}
+        if self.cfg.flat:
+            shapes.update(scale_target=(self.n_offsets, 3), scale_weight=(self.n_offsets, 3), scale_reference=(self.n_offsets, 3),
+                          spectral_low=(self.n_offsets,))
+        return {k: torch.zeros((count,)+shape, device=device, dtype=torch.bool if k in ('fit_valid', 'valid', 'spectral_low') else torch.float32) for k, shape in shapes.items()}
 
     @property
     def active(self):
         return self.cfg.enabled and not self.suspended
 
     def grow(self, count):
+        if self.inference_only:
+            raise ValueError('Compact geometry is inference-only; resume from the training model/checkpoint')
         extra = self.empty(count, self.data['valid'].device)
         self.data = {k: torch.cat((v, extra[k])) for k, v in self.data.items()}
 
     def prune(self, keep):
+        if self.inference_only:
+            raise ValueError('Compact geometry is inference-only; resume from the training model/checkpoint')
         self.data = {k: v[keep] for k, v in self.data.items()}
 
     def generation(self, opacity, offsets, visible):
@@ -320,7 +347,7 @@ class GeometryState:
         """
         if not self.active:
             return opacity, offsets
-        d = {k: v[visible] for k, v in self.data.items()}
+        d = {k: self.data[k][visible] for k in self.inference_fields}
         cfg = self.cfg
         reliable = d['valid'] & (d['views'] >= cfg.min_views)
         curve = torch.where(d['fit_valid'], d['curvature'], .25*d['curvature_proxy'])
@@ -356,10 +383,29 @@ class GeometryState:
             allowed &= ~use[:, None] | in_layer
         return torch.where(allowed, opacity, torch.zeros_like(opacity)), offsets
 
+    def quality_mask(self, curvature_threshold, photo_threshold):
+        d = self.data
+        reliable = d['valid'] & (d['views'] >= self.cfg.min_views)
+        structure = ((d['fit_valid'] & (d['curvature'] >= curvature_threshold))
+                     | (d['edge'] >= self.cfg.edge_threshold))
+        return reliable & structure & (d['photo'] >= photo_threshold)
+
     def payload(self, anchors):
+        if self.inference_only:
+            raise ValueError('Compact geometry cannot be saved as a training checkpoint')
         return {'version': 1, 'config': asdict(self.cfg), 'n_offsets': self.n_offsets,
                 'anchors': anchors.detach().cpu(), 'data': {k: v.cpu() for k, v in self.data.items()},
                 'cursor': self.cursor, 'view_cursor': self.view_cursor, 'last_update': self.last_update}
+
+    @staticmethod
+    def anchor_digest(anchors):
+        return hashlib.sha256(anchors.detach().contiguous().cpu().numpy().tobytes()).hexdigest()
+
+    def inference_payload(self, anchors):
+        return {'version': 2, 'inference_only': True, 'config': asdict(self.cfg),
+                'n_offsets': self.n_offsets, 'anchor_count': len(anchors),
+                'anchor_sha256': self.anchor_digest(anchors),
+                'data': {key: self.data[key].detach().cpu().contiguous() for key in self.inference_fields}}
 
     def save(self, path, anchors):
         if self.cfg.enabled:
@@ -373,18 +419,29 @@ class GeometryState:
     @classmethod
     def from_payload(cls, payload, anchors, n_offsets):
         payload = dict(payload)
-        payload['anchors'] = payload['anchors'].to(anchors.device)
         payload['data'] = {k: v.to(anchors.device) for k, v in payload['data'].items()}
-        if payload['version'] != 1 or payload['n_offsets'] != n_offsets or not torch.equal(payload['anchors'], anchors):
+        compact = payload['version'] == 2
+        if compact:
+            aligned = (payload.get('inference_only') is True and payload['anchor_count'] == len(anchors)
+                       and payload['anchor_sha256'] == cls.anchor_digest(anchors))
+        else:
+            aligned = payload['version'] == 1 and torch.equal(payload['anchors'].to(anchors.device), anchors)
+        if not aligned or payload['n_offsets'] != n_offsets:
             raise ValueError('Geometry cache does not match anchors/capacity')
         result = cls(GeometryConfig(**payload['config']), anchors, n_offsets)
-        for key, value in result.data.items():
+        required = cls.inference_fields if compact else tuple(result.data)
+        if compact and set(payload['data']) != set(required):
+            raise ValueError('Invalid compact geometry fields')
+        for key in required:
+            value = result.data[key]
             candidate = payload['data'][key]
             if candidate.shape != value.shape or candidate.dtype != value.dtype or not torch.isfinite(candidate).all():
                 raise ValueError('Invalid geometry cache tensor: ' + key)
         result.data = payload['data']
-        for key in ('cursor', 'view_cursor', 'last_update'):
-            setattr(result, key, int(payload[key]))
+        result.inference_only = compact
+        if not compact:
+            for key in ('cursor', 'view_cursor', 'last_update'):
+                setattr(result, key, int(payload[key]))
         return result
 
 
@@ -394,6 +451,8 @@ def update_geometry(scene, pipe, background, iteration, render_fn, prefilter_fn)
     state = pc.geometry
     if state is None or not state.cfg.enabled:
         return None
+    if state.inference_only:
+        raise ValueError('Compact geometry is inference-only; resume from the training model/checkpoint')
     cfg = state.cfg
     if iteration < cfg.warmup or (state.last_update and iteration-state.last_update < cfg.interval):
         return None
@@ -463,6 +522,10 @@ def update_geometry(scene, pipe, background, iteration, render_fn, prefilter_fn)
         evidence = cfg.jump_weight*normalized+(1-cfg.jump_weight)*d['layer']
         d['edge'] = multiview_consensus(evidence, d['view_weight'], cfg.edge_threshold, cfg.consensus_eta)
     state.last_update = iteration
+    extra = {}
+    if cfg.flat:
+        from utils.shape_allocation import update_scale_targets
+        extra = update_scale_targets(scene, pipe, background, iteration, ids, selected)
     return {'updated': len(ids), 'reliable': int(reliable.sum()), 'quadric': int((reliable & d['fit_valid']).sum()),
             'curvature_mean': float(d['curvature'][reliable].mean()) if reliable.any() else 0.,
-            'edge_mean': float(d['edge'][reliable].mean()) if reliable.any() else 0.}
+            'edge_mean': float(d['edge'][reliable].mean()) if reliable.any() else 0., **extra}

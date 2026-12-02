@@ -5,9 +5,9 @@
 set -euo pipefail
 
 PROJECT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-DATA_ROOT="${DATA_ROOT:-${HOME}/AD/dataset/db}"
-PYTHON_BIN="${PYTHON_BIN:-/mnt/nvme1n1/zhutianchi/miniconda/envs/octree-gs/bin/python}"
-OUTPUT_ROOT="${OUTPUT_ROOT:-${PROJECT_DIR}/outputs/db}"
+DATA_ROOT="${DATA_ROOT:-${PROJECT_DIR}/../dataset/deepblender}"
+PYTHON_BIN="${PYTHON_BIN:-${PROJECT_DIR}/../miniconda3/envs/CurvAlloc_GS/bin/python}"
+OUTPUT_ROOT="${OUTPUT_ROOT:-${PROJECT_DIR}/output/db}"
 EXP_NAME="${EXP_NAME:-geometry_adaptive}"
 PORT="${PORT:-$((10000 + $$ % 40000))}"
 RUN_ID="$(date +%Y-%m-%d_%H-%M-%S)_$$"

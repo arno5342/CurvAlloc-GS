@@ -14,6 +14,7 @@ from einops import repeat
 import math
 from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
 from scene.gaussian_model import GaussianModel
+from utils.hico_clca import _apply_cross_level_context
 
 def build_rotation(r):
     norm = torch.sqrt(
@@ -40,7 +41,7 @@ def build_rotation(r):
     R[:, 2, 2] = 1 - 2 * (x * x + y * y)
     return R
 
-def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask=None, is_training=False,  ape_code=-1):
+def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask=None, is_training=False, ape_code=-1, return_aux=False):
     ## view frustum filtering for acceleration    
     if visible_mask is None:
         visible_mask = torch.ones(pc.get_anchor.shape[0], dtype=torch.bool, device = pc.get_anchor.device)
@@ -57,6 +58,11 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
     ob_dist = ob_view.norm(dim=1, keepdim=True)
     # view
     ob_view = ob_view / ob_dist
+
+    if pc.clca_enabled:
+        feat = _apply_cross_level_context(pc, feat, level)
+        if is_training and torch.is_grad_enabled():
+            pc._clca_visible = visible_mask.detach().clone()
 
     ## view-adaptive feature
     if pc.use_feat_bank:
@@ -153,12 +159,16 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
     offsets = offsets * scaling_repeat[:,:3]
     xyz = repeat_anchor + offsets 
 
-    if is_training:
+    if geometry is not None and geometry.active and (geometry.cfg.boundary or geometry.cfg.flat):
+        from utils.shape_allocation import shape_generation
+        scaling = shape_generation(pc, xyz, scaling, rot, visible_mask, mask)
+
+    if is_training or return_aux:
         return xyz, color, opacity, scaling, rot, neural_opacity, mask
     else:
         return xyz, color, opacity, scaling, rot
 
-def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier=1.0, visible_mask=None, retain_grad=False, ape_code=-1, geometry_depth=False):
+def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier=1.0, visible_mask=None, retain_grad=False, ape_code=-1, geometry_depth=False, cap_sample=None, dngc=False):
     """
     Render the scene. 
     
@@ -166,6 +176,32 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     """
 
     is_training = pc.get_color_mlp.training
+    if dngc and pc.raster_backend != 'urban':
+        raise ValueError('DNGC requires the Urban RGB backend')
+    if pc.raster_backend == 'urban':
+        from gaussian_renderer.urban import rasterize_urban
+        if visible_mask is None:
+            visible_mask = torch.ones(len(pc.get_anchor), dtype=torch.bool, device=pc.get_anchor.device)
+        xyz, color, opacity, scaling, rot, neural_opacity, mask = generate_neural_gaussians(
+            viewpoint_camera, pc, visible_mask, is_training=is_training, ape_code=ape_code, return_aux=True)
+        visible_ids = visible_mask.nonzero(as_tuple=True)[0]
+        slots = (visible_ids[:, None]*pc.n_offsets + torch.arange(pc.n_offsets, device=xyz.device)).reshape(-1)[mask]
+        sample = is_training if cap_sample is None else cap_sample
+        if pc.cap_enabled and not pc.cap_frozen and sample:
+            anchor_mask = pc.get_view_mask(pc._anchor_mask_score_base[visible_mask])
+            anchor_mask = pc.protect_cap_samples(anchor_mask, visible_mask)
+            gs_masks = anchor_mask.expand(-1, pc.n_offsets).reshape(-1)[mask]
+        else:
+            gs_masks = opacity.new_ones(len(opacity))
+        package = rasterize_urban(viewpoint_camera, xyz, color, opacity, scaling*scaling_modifier,
+                                  rot, gs_masks, bg_color, retain_grad, geometry_depth)
+        package.update(selection_mask=mask, neural_opacity=neural_opacity, scaling=scaling,
+                       slot_ids=slots, gs_view_mask=gs_masks)
+        if dngc:
+            from gaussian_renderer.hico import rasterize_geometry
+            package['dngc'] = rasterize_geometry(viewpoint_camera, xyz, color, opacity,
+                scaling*scaling_modifier, rot, gs_masks, bg_color, retain_grad=True)
+        return package
         
     if is_training:
         xyz, color, opacity, scaling, rot, neural_opacity, mask = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training)
@@ -259,6 +295,11 @@ def prefilter_voxel(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch
     
     Background tensor (bg_color) must be on GPU!
     """
+
+    geometry = getattr(pc, 'geometry', None)
+    if geometry is not None and (geometry.cfg.flat or geometry.cfg.support_safe):
+        from utils.shape_allocation import conservative_anchor_mask
+        return conservative_anchor_mask(viewpoint_camera, pc, scaling_modifier)
 
     # Set up rasterization configuration
     tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)

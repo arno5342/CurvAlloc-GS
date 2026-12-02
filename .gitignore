@@ -2,6 +2,7 @@
 .vscode
 temp*
 outputs*
+output/
 debug*
 log*
 wandb*
@@ -14,3 +15,11 @@ diff_rasterization/dist
 tensorboard_3d
 screenshots
 *.so
+submodules/gsplat-urbangs/*.egg-info/
+submodules/gsplat-urbangs/build/
+submodules/gsplat-urbangs/dist/
+submodules/hico-rasterization/*.egg-info/
+submodules/hico-rasterization/build/
+submodules/hico-rasterization/dist/
+!submodules/hico-rasterization/third_party/glm/glm/gtx/log_base.hpp
+!submodules/hico-rasterization/third_party/glm/glm/gtx/log_base.inl

@@ -1,0 +1,29 @@
+{
+  "repository": "https://github.com/LinjieLyu/SADGS",
+  "commit": "029814fb5ed773e4a794cec5115951a64f610ab8",
+  "files": {
+    "utils/loss_utils.py": {
+      "sha256": "b2707d0ef71663e5942ee5d0117fe241e545d6e33e7c7725dd53550171a38884",
+      "functions": [
+        "fast_gaussian_blur",
+        "get_structure_tensor_torch",
+        "get_multiscale_structure_tensor_v1",
+        "get_multiscale_structure_tensor_v2"
+      ]
+    },
+    "utils/general_utils.py": {
+      "sha256": "77c830e4fcb5bf1b59a8e6a25f2b94d218e882397d4ebbf588b34412d1583ce2",
+      "functions": [
+        "build_rotation",
+        "matrix_to_quaternion"
+      ]
+    },
+    "utils/freq_utils.py": {
+      "sha256": "805e47ee43d6fb956e196ec0d748c2bcf6853cf8e46b234b2e8209aec79998ac",
+      "functions": [
+        "compute_projected_axes_subset",
+        "update_freq_stats_online"
+      ]
+    }
+  }
+}

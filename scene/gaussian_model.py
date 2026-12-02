@@ -92,6 +92,16 @@ class GaussianModel:
 
         self._anchor = torch.empty(0)
         self.geometry = None
+        self.clca_enabled = False
+        self.mlp_context = None
+        self.clca_audit = {}
+        self.dngc_enabled = False
+        self.dngc_config = {}
+        self.dngc_audit = {}
+        self.cap_enabled = False
+        self.cap_frozen = False
+        self.cap_quality_enabled = False
+        self.raster_backend = 'native'
         self._level = torch.empty(0)
         self._offset = torch.empty(0)
         self._anchor_feat = torch.empty(0)
@@ -143,6 +153,16 @@ class GaussianModel:
                 nn.Sigmoid()
             ).cuda()
 
+    def configure_clca(self, args):
+        self.clca_enabled = bool(getattr(args, 'clca', False))
+        if self.clca_enabled:
+            # HiCo-GS source architecture; disabled controls consume no extra RNG.
+            self.mlp_context = nn.Sequential(
+                nn.Linear(self.feat_dim * 3, self.feat_dim),
+                nn.ReLU(True),
+                nn.Linear(self.feat_dim, self.feat_dim),
+            ).cuda()
+
     def configure_geometry(self, args, ply_path=None):
         config = GeometryConfig.from_args(args)
         cache = Path(ply_path).with_suffix('.geometry.pt') if ply_path else None
@@ -155,10 +175,36 @@ class GaussianModel:
         else:
             self.geometry = None
 
+    def configure_cap(self, args):
+        self.cap_enabled = bool(getattr(args, 'cap', False))
+        self.cap_frozen = False
+        self.raster_backend = 'urban' if self.cap_enabled else getattr(args, 'raster_backend', 'native')
+        if self.raster_backend not in ('native', 'urban'):
+            raise ValueError('Unknown raster backend: ' + self.raster_backend)
+        if self.cap_enabled:
+            scores = self._anchor.new_tensor([10., 1.]).repeat(len(self._anchor), 1)
+            self._anchor_mask_score_base = nn.Parameter(scores)
+            # PLY levels are absolute IDs even if pruning removes every coarse anchor.
+            self.levels = max(int(self.levels), int(self._level.max()) + 1)
+
+    def update_cap_phase(self, iteration):
+        if not self.cap_enabled or self.cap_frozen:
+            return False
+        stop = self.cap_config['cap_stop']
+        if not stop or iteration <= stop:
+            return False
+        self.cap_frozen = True
+        self.cap_frozen_anchor_count = len(self._anchor)
+        self._anchor_mask_score_base.requires_grad_(False)
+        self._anchor_mask_score_base.grad = None
+        return True
+
     def eval(self):
         self.mlp_opacity.eval()
         self.mlp_cov.eval()
         self.mlp_color.eval()
+        if self.clca_enabled:
+            self.mlp_context.eval()
         if self.use_feat_bank:
             self.mlp_feature_bank.eval()
         if self.appearance_dim > 0:
@@ -168,6 +214,8 @@ class GaussianModel:
         self.mlp_opacity.train()
         self.mlp_cov.train()
         self.mlp_color.train()
+        if self.clca_enabled:
+            self.mlp_context.train()
         if self.use_feat_bank:                   
             self.mlp_feature_bank.train()
         if self.appearance_dim > 0:
@@ -176,8 +224,10 @@ class GaussianModel:
     def capture(self):
         tensor_names = ('_anchor', '_level', '_extra_level', '_offset', '_anchor_feat',
                         '_scaling', '_rotation', '_opacity', 'opacity_accum',
-                        'offset_gradient_accum', 'offset_denom', 'anchor_demon')
-        module_names = ('mlp_opacity', 'mlp_cov', 'mlp_color', 'mlp_feature_bank', 'embedding_appearance')
+                        'offset_gradient_accum', 'offset_denom', 'anchor_demon',
+                        '_anchor_mask_score_base', 'weights_max_scaled',
+                        'weights_max_scaled_pixles', 'anchor_demon_grad')
+        module_names = ('mlp_opacity', 'mlp_cov', 'mlp_color', 'mlp_context', 'mlp_feature_bank', 'embedding_appearance')
         metadata = ('voxel_size', 'standard_dist', 'spatial_lr_scale', 'init_pos', 'levels',
                     'init_level', 'cam_infos', 'coarse_intervals')
         return {'format_version': 2,
@@ -185,13 +235,29 @@ class GaussianModel:
                 'modules': {name: getattr(self, name).state_dict() for name in module_names if getattr(self, name, None) is not None},
                 'metadata': {name: getattr(self, name) for name in metadata if hasattr(self, name)},
                 'optimizer': self.optimizer.state_dict(),
-                'geometry': self.geometry.payload(self.get_anchor) if self.geometry is not None else None}
+                'geometry': self.geometry.payload(self.get_anchor) if self.geometry is not None else None,
+                'cap_enabled': self.cap_enabled, 'raster_backend': self.raster_backend,
+                'clca_enabled': self.clca_enabled, 'clca_audit': self.clca_audit,
+                'shape_audit': getattr(self, 'shape_audit', {}),
+                'dngc_config': self.dngc_config, 'dngc_audit': self.dngc_audit,
+                'cap_frozen': self.cap_frozen,
+                'cap_quality_audit': getattr(self, 'cap_quality_audit', {}),
+                'cap_config': getattr(self, 'cap_config', None),
+                'cap_rng': {'cpu': torch.get_rng_state(), 'cuda': torch.cuda.get_rng_state()}
+                           if self.cap_enabled or self.clca_enabled or self.dngc_enabled else None}
     
     def restore(self, model_args, training_args):
         if not isinstance(model_args, dict) or model_args.get('format_version') != 2:
             raise ValueError('Unsupported legacy training checkpoint; load its PLY/MLP export instead.')
+        if model_args.get('cap_enabled', False) != self.cap_enabled:
+            raise ValueError('Checkpoint CAP setting differs from the training configuration')
+        if model_args.get('raster_backend', 'native') != self.raster_backend:
+            raise ValueError('Checkpoint raster backend differs from the training configuration')
+        if model_args.get('clca_enabled', False) != self.clca_enabled:
+            raise ValueError('Checkpoint CLCA setting differs from the training configuration')
         device = self._anchor.device
-        parameters = ('_anchor', '_offset', '_anchor_feat', '_scaling', '_rotation', '_opacity')
+        parameters = ('_anchor', '_offset', '_anchor_feat', '_scaling', '_rotation', '_opacity',
+                      '_anchor_mask_score_base')
         for name, value in model_args['metadata'].items():
             setattr(self, name, value.to(device) if torch.is_tensor(value) else value)
         for name, value in model_args['tensors'].items():
@@ -200,15 +266,46 @@ class GaussianModel:
         for name, state in model_args['modules'].items():
             getattr(self, name).load_state_dict(state)
         self.training_setup(training_args)
-        for name in ('opacity_accum', 'offset_gradient_accum', 'offset_denom', 'anchor_demon'):
+        if model_args.get('dngc_config', {}) != self.dngc_config:
+            raise ValueError('Checkpoint DNGC configuration differs from the training configuration')
+        if self.cap_enabled:
+            saved_config = dict(model_args.get('cap_config') or {})
+            saved_config.setdefault('cap_stop', 0)
+            saved_config.setdefault('cap_quality', False)
+            saved_config.setdefault('cap_quality_curvature', 0.5)
+            saved_config.setdefault('cap_quality_photo', 0.5)
+            if saved_config != self.cap_config:
+                raise ValueError('Checkpoint CAP hyperparameters or training schedule differ')
+        for name in ('opacity_accum', 'offset_gradient_accum', 'offset_denom', 'anchor_demon',
+                     'weights_max_scaled', 'weights_max_scaled_pixles', 'anchor_demon_grad'):
             if name in model_args['tensors']:
                 setattr(self, name, model_args['tensors'][name].to(device))
+            elif hasattr(self, name):
+                delattr(self, name)
         self.optimizer.load_state_dict(model_args['optimizer'])
+        self.cap_quality_audit = model_args.get('cap_quality_audit', {})
+        self.clca_audit = model_args.get('clca_audit', {})
+        self.dngc_audit = model_args.get('dngc_audit', {})
+        if model_args.get('shape_audit'):
+            self.shape_audit = model_args['shape_audit']
         self._anchor_mask = torch.ones(len(self._anchor), dtype=torch.bool, device=device)
         if model_args['geometry'] is not None:
-            self.geometry = GeometryState.from_payload(model_args['geometry'], self.get_anchor, self.n_offsets)
+            restored_geometry = GeometryState.from_payload(model_args['geometry'], self.get_anchor, self.n_offsets)
+            if self.geometry is not None:
+                keys = ('boundary', 'flat', 'support_safe', 'shape_warmup', 'shape_ramp',
+                        'flat_weight', 'flat_gain', 'flat_curvature', 'flat_eta')
+                if any(getattr(self.geometry.cfg, k) != getattr(restored_geometry.cfg, k) for k in keys):
+                    raise ValueError('Checkpoint shape controls differ from requested configuration')
+            self.geometry = restored_geometry
         elif self.geometry is not None:
             self.geometry = GeometryState(self.geometry.cfg, self.get_anchor, self.n_offsets)
+        if model_args.get('cap_frozen', False):
+            if not self.cap_enabled or not self.cap_config['cap_stop']:
+                raise ValueError('Frozen CAP checkpoint requires a nonzero cap_stop')
+            self.update_cap_phase(self.cap_config['cap_stop'] + 1)
+        if (self.cap_enabled or self.clca_enabled or self.dngc_enabled) and model_args.get('cap_rng') is not None:
+            torch.set_rng_state(model_args['cap_rng']['cpu'].cpu())
+            torch.cuda.set_rng_state(model_args['cap_rng']['cuda'].cpu())
 
     @property
     def get_appearance(self):
@@ -426,6 +523,27 @@ class GaussianModel:
         self._anchor_mask = (self._level.squeeze(dim=1) <= int_level)
 
     def training_setup(self, training_args):
+        self.dngc_enabled = bool(getattr(training_args, 'dngc', False))
+        self.dngc_config = {}
+        self.dngc_audit = {}
+        if self.dngc_enabled:
+            if self.raster_backend != 'urban':
+                raise ValueError('DNGC currently requires the controlled Urban RGB backend')
+            self.dngc_config = {k: getattr(training_args, k) for k in (
+                'dngc_from', 'dngc_warmup', 'dngc_lambda_nc', 'dngc_lambda_ns', 'dngc_lambda_ds')}
+            if not 0 <= training_args.dngc_from < training_args.iterations or training_args.dngc_warmup <= 0:
+                raise ValueError('Invalid DNGC start or warmup')
+            if min(training_args.dngc_lambda_nc, training_args.dngc_lambda_ns, training_args.dngc_lambda_ds) < 0:
+                raise ValueError('DNGC loss weights must be nonnegative')
+        if training_args.cap_stop and not self.cap_enabled:
+            raise ValueError('cap_stop requires CAP to be enabled')
+        self.cap_quality_enabled = training_args.cap_quality
+        self.cap_quality_audit = {}
+        if self.cap_quality_enabled:
+            if not self.cap_enabled or self.geometry is None or not self.geometry.active or self.geometry.inference_only:
+                raise ValueError('cap_quality requires CAP and full training geometry')
+            if not (0 < training_args.cap_quality_curvature <= 1 and 0 < training_args.cap_quality_photo <= 1):
+                raise ValueError('CAP quality thresholds must be in (0,1]')
         self.percent_dense = training_args.percent_dense
 
         self.opacity_accum = torch.zeros((self.get_anchor.shape[0], 1), device="cuda")
@@ -447,8 +565,33 @@ class GaussianModel:
         ]
         if self.appearance_dim > 0:
             l.append({'params': self.embedding_appearance.parameters(), 'lr': training_args.appearance_lr_init, "name": "embedding_appearance"})
+        if self.clca_enabled:
+            l.append({'params': self.mlp_context.parameters(), 'lr': training_args.mlp_color_lr_init,
+                      'name': 'mlp_context'})
         if self.use_feat_bank:
             l.append({'params': self.mlp_feature_bank.parameters(), 'lr': training_args.mlp_featurebank_lr_init, "name": "mlp_featurebank"})
+        if self.cap_enabled:
+            self.cap_frozen = False
+            if not 0 <= training_args.cap_start < training_args.iterations:
+                raise ValueError('CAP start must be within the training interval')
+            if training_args.cap_stop and not (training_args.cap_start < training_args.cap_stop < training_args.iterations
+                                              and training_args.cap_stop >= training_args.update_until):
+                raise ValueError('cap_stop must be after cap_start, at or after update_until, and before iterations')
+            if min(training_args.cap_growing_interval, training_args.cap_prune_interval,
+                   training_args.cap_refresh_interval) <= 0:
+                raise ValueError('CAP intervals must be positive')
+            if min(training_args.lambda_mask, training_args.mask_score_lr, training_args.weights_scale) <= 0:
+                raise ValueError('CAP loss weight, learning rate and contribution scale must be positive')
+            self.cap_config = {name: getattr(training_args, name) for name in (
+                'lambda_mask', 'mask_score_lr', 'weights_scale', 'cap_start', 'cap_stop', 'cap_growing_interval',
+                'cap_prune_interval', 'cap_refresh_interval', 'start_stat', 'update_from',
+                'update_until', 'update_anchor', 'iterations', 'cap_quality',
+                'cap_quality_curvature', 'cap_quality_photo')}
+            self.weights_max_scaled = self._anchor.new_zeros((len(self._anchor)*self.n_offsets, 1))
+            self.weights_max_scaled_pixles = torch.zeros_like(self.weights_max_scaled)
+            self.anchor_demon_grad = self._anchor.new_zeros((len(self._anchor), 1))
+            l.append({'params': [self._anchor_mask_score_base], 'lr': training_args.mask_score_lr,
+                      'name': 'mask_score'})
 
         self.optimizer = torch.optim.Adam(l, lr=0.0, eps=1e-15)
         self.anchor_scheduler_args = get_expon_lr_func(lr_init=training_args.position_lr_init*self.spatial_lr_scale,
@@ -500,7 +643,7 @@ class GaussianModel:
             if param_group["name"] == "mlp_cov":
                 lr = self.mlp_cov_scheduler_args(iteration)
                 param_group['lr'] = lr
-            if param_group["name"] == "mlp_color":
+            if param_group["name"] in ("mlp_color", "mlp_context"):
                 lr = self.mlp_color_scheduler_args(iteration)
                 param_group['lr'] = lr
             if self.use_feat_bank and param_group["name"] == "mlp_featurebank":
@@ -657,8 +800,90 @@ class GaussianModel:
         return optimizable_tensors
 
 
-    # statis grad information to guide liftting. 
-    def training_statis(self, viewspace_point_tensor, opacity, update_filter, offset_selection_mask, anchor_visible_mask):
+    # CAP equations and sampling follow Urban-GS 19a51d7, whole-anchor path.
+    def get_view_mask(self, mask_score):
+        return nn.functional.gumbel_softmax(nn.functional.log_softmax(mask_score, dim=-1), hard=True)[:, 0:1]
+
+    @torch.no_grad()
+    def cap_quality_mask(self):
+        if not self.cap_quality_enabled or self.cap_frozen:
+            return torch.zeros(len(self._anchor), dtype=torch.bool, device=self._anchor.device)
+        return (self.geometry.quality_mask(self.cap_config['cap_quality_curvature'],
+                                          self.cap_config['cap_quality_photo'])
+                & (self.anchor_demon_grad.reshape(-1) > 10))
+
+    def protect_cap_samples(self, sampled, visible):
+        if not self.cap_quality_enabled:
+            return sampled
+        protected = self.cap_quality_mask()[visible, None]
+        key = 'forced_keep_anchor_samples'
+        self.cap_quality_audit[key] = self.cap_quality_audit.get(key, 0) + int(protected.sum())
+        return torch.where(protected, torch.ones_like(sampled), sampled)
+
+    @torch.no_grad()
+    def filter_cap_prune(self, mask, reason):
+        if not self.cap_quality_enabled:
+            return mask
+        # Never protect a completely noncontributing anchor from physical deletion.
+        contributing = self.weights_max_scaled.reshape(-1, self.n_offsets).amax(-1) > 0
+        protected = self.cap_quality_mask() & contributing
+        blocked = mask & protected
+        for suffix, value in [('candidates', int(mask.sum())), ('blocked', int(blocked.sum())),
+                              ('removed', int((mask & ~protected).sum()))]:
+            key = reason + '_' + suffix
+            self.cap_quality_audit[key] = self.cap_quality_audit.get(key, 0) + value
+        return mask & ~protected
+
+    def cap_loss(self, opt):
+        if self.cap_frozen:
+            raise RuntimeError('CAP loss is disabled during fixed-anchor refinement')
+        gs_mask = self.get_view_mask(self._anchor_mask_score_base)
+        weights = self.weights_max_scaled.view(-1, self.n_offsets).detach()
+        pixel_cal = self.weights_max_scaled_pixles.view(-1, self.n_offsets)
+        valid_demon = self.anchor_demon_grad > 10
+        weights = weights / (pixel_cal + 1e-5) / 1000
+        weights = (weights * opt.weights_scale).clamp(0, 1)
+        valid_num = (weights > 0).sum(dim=-1) + 1e-5
+        weights_mean = 1 - weights.sum(dim=-1) / valid_num
+        if self.cap_quality_enabled:
+            weights_mean = torch.where(self.cap_quality_mask(), torch.zeros_like(weights_mean), weights_mean)
+        return (weights_mean[..., None] * gs_mask * valid_demon).mean()
+
+    @torch.no_grad()
+    def reset_weight_max(self):
+        self.weights_max_scaled.zero_()
+        self.weights_max_scaled_pixles = torch.zeros_like(self.weights_max_scaled, dtype=torch.int32)
+
+    @torch.no_grad()
+    def update_cap_statistics(self, render_pkg, with_grad=True):
+        visible = render_pkg['visibility_filter']
+        ids = render_pkg['slot_ids'][visible]
+        pixels = render_pkg['pixels_num'].reshape(-1, 1)
+        weights_scaled = render_pkg['weights_scaled'].reshape(-1, 1) / (pixels + 1e-5)
+        self.weights_max_scaled[ids] += pixels[visible] * weights_scaled[visible]
+        self.weights_max_scaled_pixles[ids] += pixels[visible].to(self.weights_max_scaled_pixles.dtype)
+        if with_grad:
+            grad = render_pkg['viewspace_points'].grad
+            if grad is None:
+                raise RuntimeError('CAP requires retained screen-space gradients after densification too')
+            grad = grad.reshape(-1, grad.shape[-1])[:, :2] * render_pkg['gradient_scale']
+            offset_grads = torch.zeros_like(self.weights_max_scaled)
+            offset_grads[ids] = torch.linalg.vector_norm(grad[visible], dim=-1, keepdim=True)
+            anchor_grad = offset_grads.reshape(-1, self.n_offsets).sum(dim=-1)
+            self.anchor_demon_grad[anchor_grad > 0] += 1
+
+    @torch.no_grad()
+    def prune_with_gs_mask(self):
+        scores = self._anchor_mask_score_base.unsqueeze(0).expand(10, -1, -1)
+        res = nn.functional.gumbel_softmax(nn.functional.log_softmax(scores, dim=-1), hard=True)[:, :, 0].sum(0)
+        prune_mask = res == 0.
+        prune_mask = self.filter_cap_prune(prune_mask, 'mask')
+        count = int(prune_mask.sum())
+        self.prune_anchor(prune_mask)
+        return count
+
+    # statis grad information to guide liftting.
+    def training_statis(self, viewspace_point_tensor, opacity, update_filter, offset_selection_mask, anchor_visible_mask, gradient_scale=None):
         # update opacity stats
         temp_opacity = opacity.clone().view(-1).detach()
         temp_opacity[temp_opacity<0] = 0
@@ -676,7 +901,10 @@ class GaussianModel:
         temp_mask = combined_mask.clone()
         combined_mask[temp_mask] = update_filter
         
-        grad_norm = torch.norm(viewspace_point_tensor.grad[update_filter,:2], dim=-1, keepdim=True)
+        grad = viewspace_point_tensor.grad.reshape(-1, viewspace_point_tensor.shape[-1])[:, :2]
+        if gradient_scale is not None:
+            grad = grad * gradient_scale
+        grad_norm = torch.norm(grad[update_filter], dim=-1, keepdim=True)
         self.offset_gradient_accum[combined_mask] += grad_norm
         self.offset_denom[combined_mask] += 1
         
@@ -714,8 +942,45 @@ class GaussianModel:
             
         return optimizable_tensors
 
+    @torch.no_grad()
+    def record_clca_prune(self, mask):
+        if not self.clca_enabled or not hasattr(self, '_clca_visible'):
+            return
+        # Diagnose last training view's context change without affecting decisions.
+        visible = torch.zeros_like(mask)
+        visible[:len(self._clca_visible)] = self._clca_visible
+        audit = self.clca_audit
+        if (visible & mask).any():
+            audit['prune_events'] = audit.get('prune_events', 0) + 1
+            audit['removed_visible'] = audit.get('removed_visible', 0) + int((visible & mask).sum())
+            for level in torch.unique(self._level[visible]):
+                before = visible & (self._level[:, 0] == level)
+                after = before & ~mask
+                if not after.any():
+                    audit['lost_visible_levels'] = audit.get('lost_visible_levels', 0) + 1
+                    continue
+                shift = float((self._anchor_feat[before].mean(0) - self._anchor_feat[after].mean(0)).square().mean().sqrt())
+                audit['level_comparisons'] = audit.get('level_comparisons', 0) + 1
+                audit['level_mean_shift_sum'] = audit.get('level_mean_shift_sum', 0.) + shift
+                audit['level_mean_shift_max'] = max(audit.get('level_mean_shift_max', 0.), shift)
+        self._clca_visible = visible[~mask]
+
     def prune_anchor(self,mask):
+        if self.cap_frozen:
+            raise RuntimeError('Anchor deletion is disabled during CAP refinement')
         valid_points_mask = ~mask
+        if self.cap_enabled and int(valid_points_mask.sum()) < 2:
+            raise RuntimeError('CAP would leave fewer than two anchors; the current PLY format cannot encode this. No fallback pruning applied.')
+
+        self.record_clca_prune(mask)
+
+        for name in ('offset_denom', 'offset_gradient_accum', 'weights_max_scaled', 'weights_max_scaled_pixles'):
+            if hasattr(self, name):
+                value = getattr(self, name).reshape(-1, self.n_offsets)[valid_points_mask]
+                setattr(self, name, value.reshape(-1, 1))
+        for name in ('opacity_accum', 'anchor_demon', 'anchor_demon_grad'):
+            if hasattr(self, name):
+                setattr(self, name, getattr(self, name)[valid_points_mask])
 
         if self.geometry is not None:
             self.geometry.prune(valid_points_mask)
@@ -730,6 +995,11 @@ class GaussianModel:
         self._rotation = optimizable_tensors["rotation"]
         self._level = self._level[valid_points_mask]    
         self._extra_level = self._extra_level[valid_points_mask]
+        if self.cap_enabled:
+            self._anchor_mask_score_base = optimizable_tensors['mask_score']
+        for name in ('_anchor_mask', '_prog_ratio', 'transition_mask'):
+            if hasattr(self, name):
+                setattr(self, name, getattr(self, name)[valid_points_mask])
     
     def get_remove_duplicates(self, grid_coords, selected_grid_coords_unique, use_chunk = True):
         if use_chunk:
@@ -745,6 +1015,8 @@ class GaussianModel:
         return remove_duplicates
     
     def anchor_growing(self, iteration, grads, threshold, update_ratio, extra_ratio, extra_up, offset_mask):
+        if self.cap_frozen:
+            raise RuntimeError('Anchor growth is disabled during CAP refinement')
         init_length = self.get_anchor.shape[0]
         grads[~offset_mask] = 0.0
         anchor_grads = torch.sum(grads.reshape(-1, self.n_offsets), dim=-1) / (torch.sum(offset_mask.reshape(-1, self.n_offsets), dim=-1) + 1e-6)
@@ -834,7 +1106,19 @@ class GaussianModel:
                 new_level = torch.cat([new_level, new_level_ds]).unsqueeze(dim=1).float().cuda()
                 
                 new_feat = self._anchor_feat.unsqueeze(dim=1).repeat([1, self.n_offsets, 1]).view([-1, self.feat_dim])[candidate_mask]
-                new_feat = scatter_max(new_feat, inverse_indices.unsqueeze(1).expand(-1, new_feat.size(1)), dim=0)[0][remove_duplicates]
+                feat_result = scatter_max(new_feat, inverse_indices.unsqueeze(1).expand(-1, new_feat.size(1)), dim=0)
+                if self.cap_enabled:
+                    sources = torch.arange(len(self._anchor), device=self._anchor.device).repeat_interleave(self.n_offsets)
+                    # Match Urban-GS's first-feature-channel source selection for both growth routes.
+                    parent = sources[candidate_mask][feat_result[1][:, 0]][remove_duplicates]
+                    if len(candidate_anchor_ds):
+                        ds_sources = sources[candidate_ds_mask]
+                        ds_features = self._anchor_feat[ds_sources]
+                        ds_result = scatter_max(ds_features, inverse_indices_ds[:, None].expand_as(ds_features), dim=0)
+                        parent_ds = ds_sources[ds_result[1][:, 0]][remove_duplicates_ds]
+                        parent = torch.cat((parent, parent_ds))
+                    new_mask_scores = self._anchor_mask_score_base[parent].detach()
+                new_feat = feat_result[0][remove_duplicates]
                 new_feat_ds = torch.zeros([candidate_anchor_ds.shape[0], self.feat_dim], dtype=torch.float, device='cuda')
                 new_feat = torch.cat([new_feat, new_feat_ds], dim=0)
                 
@@ -868,6 +1152,12 @@ class GaussianModel:
                     "offset": new_offsets,
                     "opacity": new_opacities,
                 }   
+                if self.cap_enabled:
+                    d['mask_score'] = new_mask_scores
+                    for name in ('weights_max_scaled', 'weights_max_scaled_pixles'):
+                        value = getattr(self, name)
+                        setattr(self, name, torch.cat((value, value.new_zeros((len(new_anchor)*self.n_offsets, 1)))))
+                    self.anchor_demon_grad = torch.cat((self.anchor_demon_grad, new_anchor.new_zeros((len(new_anchor), 1))))
 
                 temp_anchor_demon = torch.cat([self.anchor_demon, torch.zeros([new_opacities.shape[0], 1], device='cuda').float()], dim=0)
                 del self.anchor_demon
@@ -886,8 +1176,13 @@ class GaussianModel:
                 self._anchor_feat = optimizable_tensors["anchor_feat"]
                 self._offset = optimizable_tensors["offset"]
                 self._opacity = optimizable_tensors["opacity"]
+                if self.cap_enabled:
+                    self._anchor_mask_score_base = optimizable_tensors['mask_score']
                 self._level = torch.cat([self._level, new_level], dim=0)
                 self._extra_level = torch.cat([self._extra_level, new_extra_level], dim=0)
+                for name in ('_anchor_mask', '_prog_ratio', 'transition_mask'):
+                    if hasattr(self, name):
+                        delattr(self, name)
                 if self.geometry is not None:
                     self.geometry.grow(new_anchor.shape[0])
 
@@ -917,31 +1212,13 @@ class GaussianModel:
         prune_mask = (self.opacity_accum < min_opacity*self.anchor_demon).squeeze(dim=1)
         anchors_mask = (self.anchor_demon > check_interval*success_threshold).squeeze(dim=1) # [N, 1]
         prune_mask = torch.logical_and(prune_mask, anchors_mask) # [N] 
-        
-        # update offset_denom
-        offset_denom = self.offset_denom.view([-1, self.n_offsets])[~prune_mask]
-        offset_denom = offset_denom.view([-1, 1])
-        del self.offset_denom
-        self.offset_denom = offset_denom
-
-        offset_gradient_accum = self.offset_gradient_accum.view([-1, self.n_offsets])[~prune_mask]
-        offset_gradient_accum = offset_gradient_accum.view([-1, 1])
-        del self.offset_gradient_accum
-        self.offset_gradient_accum = offset_gradient_accum
+        prune_mask = self.filter_cap_prune(prune_mask, 'native_opacity')
         
         # update opacity accum 
         if anchors_mask.sum()>0:
             self.opacity_accum[anchors_mask] = torch.zeros([anchors_mask.sum(), 1], device='cuda').float()
             self.anchor_demon[anchors_mask] = torch.zeros([anchors_mask.sum(), 1], device='cuda').float()
         
-        temp_opacity_accum = self.opacity_accum[~prune_mask]
-        del self.opacity_accum
-        self.opacity_accum = temp_opacity_accum
-
-        temp_anchor_demon = self.anchor_demon[~prune_mask]
-        del self.anchor_demon
-        self.anchor_demon = temp_anchor_demon
-
         if prune_mask.shape[0]>0:
             self.prune_anchor(prune_mask)
 
@@ -955,6 +1232,9 @@ class GaussianModel:
             cov_mlp.save(os.path.join(path, 'cov_mlp.pt'))
             color_mlp = torch.jit.trace(self.mlp_color, (torch.rand(1, self.feat_dim+self.view_dim+self.color_dist_dim+self.appearance_dim+self.level_dim).cuda()))
             color_mlp.save(os.path.join(path, 'color_mlp.pt'))
+            if self.clca_enabled:
+                context_mlp = torch.jit.trace(self.mlp_context, torch.rand(1, self.feat_dim * 3).cuda())
+                context_mlp.save(os.path.join(path, 'context_mlp.pt'))
             if self.use_feat_bank:
                 feature_bank_mlp = torch.jit.trace(self.mlp_feature_bank, (torch.rand(1, 3+self.level_dim).cuda()))
                 feature_bank_mlp.save(os.path.join(path, 'feature_bank_mlp.pt'))
@@ -967,6 +1247,8 @@ class GaussianModel:
             param_dict['opacity_mlp'] = self.mlp_opacity.state_dict()
             param_dict['cov_mlp'] = self.mlp_cov.state_dict()
             param_dict['color_mlp'] = self.mlp_color.state_dict()
+            if self.clca_enabled:
+                param_dict['context_mlp'] = self.mlp_context.state_dict()
             if self.use_feat_bank:
                 param_dict['feature_bank_mlp'] = self.mlp_feature_bank.state_dict()
             if self.appearance_dim > 0:
@@ -981,6 +1263,10 @@ class GaussianModel:
             self.mlp_opacity = torch.jit.load(os.path.join(path, 'opacity_mlp.pt')).cuda()
             self.mlp_cov = torch.jit.load(os.path.join(path, 'cov_mlp.pt')).cuda()
             self.mlp_color = torch.jit.load(os.path.join(path, 'color_mlp.pt')).cuda()
+            if self.clca_enabled:
+                self.mlp_context = torch.jit.load(os.path.join(path, 'context_mlp.pt')).cuda()
+            elif os.path.exists(os.path.join(path, 'context_mlp.pt')):
+                raise ValueError('Model contains CLCA weights but its configuration disables CLCA')
             if self.use_feat_bank:
                 self.mlp_feature_bank = torch.jit.load(os.path.join(path, 'feature_bank_mlp.pt')).cuda()
             if self.appearance_dim > 0:
@@ -990,6 +1276,10 @@ class GaussianModel:
             self.mlp_opacity.load_state_dict(checkpoint['opacity_mlp'])
             self.mlp_cov.load_state_dict(checkpoint['cov_mlp'])
             self.mlp_color.load_state_dict(checkpoint['color_mlp'])
+            if self.clca_enabled:
+                self.mlp_context.load_state_dict(checkpoint['context_mlp'])
+            elif 'context_mlp' in checkpoint:
+                raise ValueError('Model contains CLCA weights but its configuration disables CLCA')
             if self.use_feat_bank:
                 self.mlp_feature_bank.load_state_dict(checkpoint['feature_bank_mlp'])
             if self.appearance_dim > 0:

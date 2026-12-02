@@ -1,0 +1,395 @@
+Urban-GS CAP integration into the local CurvAlloc-GS
+2026-11-05
+
+Scope
+-----
+CAP means Contribution-based Anchor Pruning. It is NOT the old 145k growth
+cap or final-100k selection. No fixed anchor-count cap was added.
+Target base: 4b8cfed8d54aceed7c6a6cf70d64e90e6d5b1a78 plus existing local
+GPU/path/backup adaptations. The old CurvAlloc_GS_v1 project is unchanged.
+Source: https://github.com/wangm-buaa/Urban-GS
+Source commit: 19a51d7875e22653043472ab5adf36c1910f1bf5
+This ports the effective whole-anchor CAP path, not Urban-GS's full urban
+pipeline. AJAD, GLO, aerial/street decomposition and inactive mask MLPs
+are not imported. Existing geometry, Gaussian generation and growth remain.
+
+Enable and reproduce
+--------------------
+From this project directory, using the CurvAlloc_GS environment:
+  bash scripts/build_extensions.sh --cap
+  bash single_train_geo.sh --cap Playroom --dry-run
+  CUDA_VISIBLE_DEVICES=0 bash single_train_geo.sh --cap Playroom
+
+Check GPU availability before choosing a card. The launcher creates a new
+directory under output/db/Playroom/geometry_adaptive_cap/ on each invocation,
+runs 40k iterations, then reloads, renders and evaluates the saved model.
+It retains lambda_dssim=0.20, not the old stable-v1 lambda=0.19 settings.
+The environment is installed and the Urban CUDA extension compiled on this
+machine: Python3.10, Torch2.10.0+cu128, CUDA12.8, GCC12, RTX5090 (sm_120).
+See ENVIRONMENT.txt for the base environment. Ordinary pip gsplat does NOT
+provide this fork's gs_masks, contribution statistics or mask backward.
+
+Without --cap the original native renderer/training path remains the default.
+Direct train.py flag --raster_backend urban without --cap selects an Urban
+renderer-only control: all masks=1, no CAP loss, sampling or CAP pruning.
+Keep every other argument identical when comparing this control with --cap.
+The renderer change itself can affect quality/speed (e.g. alpha clamp .999
+versus .99); do not attribute the entire change from native to CAP alone.
+
+Implemented source behavior
+---------------------------
+1. Per-anchor [keep, drop] logits initialized to [10,1], optimized with Adam.
+   LogSoftmax + hard Gumbel-Softmax, temperature1, one shared mask per anchor.
+2. Direct use of upstream custom gsplat forward/backward. Masks enter alpha
+   compositing, not Python positive-opacity filtering. A sampled-off Gaussian
+   can still receive a reconstruction gradient on its mask.
+3. Original pixel counts and integer-scaled relative alpha*T contributions.
+   Explicit indices map visible/geometry-selected offsets to global N*K slots.
+   weights_max_scaled is an accumulated SUM despite its upstream name.
+4. Original loss, including a separately sampled regularizer mask:
+     w = clamp(3 * W/(P+1e-5)/1000, 0, 1)
+     q = sum_k(w) / (count_k(w>0)+1e-5)
+     L_cap = mean((1-q) * sampled_keep_mask * (gradient_observations>10))
+     L_total = L_existing + 0.003 * L_cap
+   W/P are detached; the valid count is nonzero-gradient observations, not
+   distinct cameras. The exact loss and logit gradients are tested against
+   functions extracted from the unchanged original Urban repository.
+5. Ten independent samples per pruning event; delete an anchor only if all
+   ten say drop. This is not ten consecutive training iterations.
+6. Full-training-camera contribution refresh and the upstream near-zero rule
+   max_k(W)<10. This threshold is in raw scaled statistic units.
+7. Same-level and L+1 newborn anchors inherit logits from the source selected
+   by scatter_max's first feature channel. Both routes reset CAP statistics
+   and extend the optimizer; existing L+1 feature initialization is unchanged.
+8. Physical deletion slices parameters, Adam state, native/CAP statistics,
+   LOD arrays and geometry caches together. CAP continues after growth ends.
+9. Checkpoints preserve logits, counters, optimizer, geometry, camera stack
+   and Python/NumPy/Torch RNG. Incompatible CAP/backend/schedule settings fail
+   explicitly. CUDA atomic operations still prevent bitwise-run guarantees.
+
+Explicit adaptations, not an Urban-GS benchmark reproduction
+-----------------------------------------------------------
+Current CurvAlloc defaults are 40k total and growth ending at25k. They remain.
+CAP coefficients use Urban's real/road configuration, whose full pipeline is
+global80k + local20k and has different growth/observation schedules.
+Current defaults:
+  start_stat=500: independent CAP observations begin after this step.
+  update_from=1500: growth-phase CAP pruning starts after this boundary.
+  cap_start=3000: mask regularization starts after this step, ends before40k.
+  cap_growing_interval=300: mask pruning during growth; native growth stays100.
+  cap_refresh_interval=5000: reset contributions, scan all training views,
+    then near-zero pruning, including the final40k event.
+  cap_prune_interval=1000: ten-sample mask pruning after25k, including40k.
+  mask_score_lr=0.01; lambda_mask=0.003; weights_scale=3.
+Training renders sample masks from the first step. Geometry-estimation and
+evaluation renders use all physical survivors without mask sampling.
+Refresh uses the existing set_anchor_mask_perlevel(..., levels-1), retaining
+distance LOD but bypassing progressive training warmup, as Urban's refresh
+has no unopened-level cutoff. It does not add a new protection quota.
+Pixel screen gradients are converted by [W/2,H/2] once when collecting stats;
+the backward graph is not altered by a gradient hook. Depth remains expected
+camera-z depth, needed by the existing geometry estimator.
+Pruning retains the upstream/current before-optimizer structural-update
+order. CAP evaluation/export occur after structural changes and optimizer
+update, so the saved artifact contains the evaluated physical survivors.
+
+Source caveats deliberately retained
+-----------------------------------
+The original contribution kernel caches the first64 splats per pixel and
+normalizes overflow splats with a running maximum. Integer thousandths and
+this overflow behavior are preserved and tested, not replaced by a proxy.
+The dependency matches upstream except for one necessary CUDA runtime fix:
+backward shared-memory allocation omitted its existing gs_masks buffer.
+One extra float per tile thread is allocated; equations are unchanged.
+See submodules/gsplat-urbangs/UPSTREAM.txt and its preserved licenses.
+Missing GLM headers were supplied from the project's existing dependency.
+
+Storage
+-------
+No mask or DoG-detail fields were added to PLY. CAP reduces physical anchor
+rows, not the allocated slot count of each survivor. Inference ignores mask
+logits as upstream does, so they live only in the training checkpoint.
+PLY + matching point_cloud.geometry.pt + the existing MLP files are required
+for deployment. Report these sizes separately and as a deployment total;
+do not report only PLY as the whole model. Checkpoints are training-only.
+Reload preserves absolute LOD IDs even if CAP removed an entire coarse level.
+Fewer than two survivors raises an explicit error because existing PLY embeds
+metadata in its first two rows; no arbitrary fallback survivors are inserted.
+
+Files
+-----
+arguments/__init__.py: flags, source coefficients, schedule parameters.
+scene/gaussian_model.py: mask/loss/stats, grow/prune alignment, resume.
+scene/__init__.py: CAP configuration on initialization/reload.
+gaussian_renderer/urban.py: thin camera/rasterizer/output adapter.
+gaussian_renderer/__init__.py: mask sampling, slot mapping, backend routing.
+train.py: CAP loss/statistics/events, late-stage pruning and final export.
+single_train_geo.sh, scripts/build_extensions.sh: launch and build switches.
+tests/test_cap.py: source parity, CUDA, growth/prune/export/resume tests.
+submodules/gsplat-urbangs/: original CUDA backend and build dependencies.
+
+Validation, not quality claims
+-----------------------------
+Tests and short Playroom runs are under output/cap_validation_20261105/.
+27 tests passed, none skipped, including original-source loss/gradient and
+ten-sample decision parity, zero-mask recovery gradients, projection units,
+both growth routes with colliding-parent inheritance, late pruning, optimizer
+state, resume and mask-free export. pip check, py_compile, bash -n, dry-run
+and git diff --check passed. The original Urban repository was not modified.
+The 1200-step lifecycle smoke uses resolution8, SfM subsampling128 and a
+shortened schedule; its PSNR is NOT a 40k result and must not enter paper tables.
+It exercises learned mask pruning, contribution pruning, growth, export,
+reload and evaluation. A separate run resumes step600 through step1200.
+Lifecycle trace: 3967 anchors at step600, 2595 at step1200; ten-sample mask
+pruning first deletes81 at step700. Resume finishes with2616 anchors; the
+two trajectories are not claimed bitwise equivalent. Checkpoint600 and its
+PLY/geometry/MLP export render all29 test views identically (max absolute
+pixel difference0). PLY retains316 bytes/anchor for K=10 and feature_dim=32.
+CUDA memory-access tests passed after the shared-memory correction. Full
+compute-sanitizer still reports cuKernelGetFunction CUDA_ERROR_INVALID_HANDLE;
+the cause is unresolved. A separate run with --report-api-errors no reports
+zero memory-access errors. This is NOT a clean full-sanitizer claim. Original
+API-error logs and memory-only logs are retained for inspection.
+The native-renderer control also passed full memcheck; the unresolved API
+error was observed in the Urban projection kernel launch, not that control.
+
+Full Playroom batch completed - 2026-11-05
+----------------------------------------
+output/playroom_cap4_20261105/ contains four fresh 40k runs on GPUs0,3,4,5,
+with --cap, geometry enabled, lambda_dssim=0.20 and the original seed0 reset.
+All four completed train/render/eval with exit0; each evaluated29 test views.
+The final means were recomputed, and frozen Python source plus the installed
+Urban CUDA binary hashes matched their pre-run provenance records.
+results.csv/results.json include every run and the arithmetic mean:
+  PSNR=30.5796875954; SSIM=0.8959566206; LPIPS=0.2936868593
+  anchors=69085.75; PLY=21.833343 MB; geometry=13.132821 MB;
+  MLP=0.055517 MB; deployment total=35.021681 MB (decimal MB).
+PLY fields were checked finite and contain no mask or DoG fields; geometry
+cache row counts match their corresponding final PLY files.
+Reference: output/playroom_geometry4_20261030/ is the same newer geometry
+baseline without CAP, not the old capped CurvAlloc_GS_v1. Its four-run means
+were PSNR30.6755018234 and PLY71.381433 MB (deployment114.361627 MB).
+This batch reduces PLY by69.4131%, with PSNR lower by0.09581 dB, SSIM lower
+by0.00116219 and LPIPS higher by0.01346922. These changes combine CAP with
+the switch to the Urban renderer; a renderer-only 40k control is still unrun.
+Pipeline wall times were21.39-22.62 minutes per run, including intermediate
+evaluation/export and final render/eval, not isolated training benchmarks.
+
+Optional fixed-anchor refinement schedule - 2026-11-06
+-----------------------------------------------------
+train.py --cap_stop 35000 keeps the original CAP equations/events through
+step35000 inclusive. Steps35001-40000 use all-one masks, no CAP loss, no CAP
+statistics/refresh and no CAP pruning. Mask logits stop learning; physical
+anchor membership is locked. Positions, offsets, scales, features, MLPs,
+geometry updates, distance LOD, opacity selection, original reconstruction
+and scale losses, learning rates and lambda_dssim=0.20 remain unchanged.
+Growth already ends at25000. cap_stop must be at/after the growth endpoint,
+after cap_start, and strictly before the total iteration count.
+Default cap_stop=0 preserves the previous full-training CAP behavior.
+This is a schedule ablation, not the original Urban-GS schedule and not the
+renderer-only control. It may retain more anchors than CAP through40k.
+Checkpoint restoration preserves the frozen state; previous CAP checkpoints
+without this field are interpreted as cap_stop=0.
+
+Four full fresh runs, one per idle GPU at a time, four total on three cards:
+  ../miniconda3/envs/CurvAlloc_GS/bin/python scripts/run_playroom4.py \
+    --cap --cap-stop 35000 --gpus 3 4 5 \
+    --output-root output/playroom_cap35k_refine5k_4_20261106
+The fourth run waits for a selected GPU to become empty; occupied GPUs are
+not shared. Each completed run is audited against cap_refinement.json:
+the final PLY count must equal the count at the refinement boundary, with
+no CAP pruning event after cap_stop. Earlier outputs are preserved.
+31 unit/integration tests pass, including cutoff boundary, no mask RNG or
+mask optimizer updates after cutoff, reconstruction gradients still active,
+frozen-checkpoint restore and compatibility with the previous CAP schedule.
+Short end-to-end checks are in output/cap_refine_validation_20261106/;
+they are not quality benchmark results.
+
+Full 35k CAP + 5k refinement batch completed - 2026-11-06
+-------------------------------------------------------
+output/playroom_cap35k_refine5k_4_20261106/ contains all four fresh 40k runs.
+Runs1/2/3 used GPUs3/4/5 concurrently; run4 waited for GPU3 to become empty.
+All four completed train/render/eval with exit0; FINISHED.json has completed4
+and no failures. The supervisor exited0 and all batch GPU processes exited.
+The settings above are unchanged, including lambda_dssim=0.20 and seed0.
+
+Run  PSNR         SSIM         LPIPS        Anchors   PLY MB     Deploy MB
+1    30.7099342   0.896528959  0.292863160   69398     21.932014  35.180016
+2    30.4689350   0.896346986  0.292379707   68931     21.784442  34.943740
+3    30.4917622   0.896255136  0.293239236   70605     22.313426  35.791060
+4    30.6971283   0.896544039  0.291718304   70905     22.408226  35.942436
+Mean 30.5919399   0.896418780  0.292550102   69959.75  22.109527  35.464313
+
+Decimal MB; deployment = PLY + matching geometry cache + three MLP files.
+Mean geometry cache=13.299013 MB; mean MLP files=0.055773 MB.
+Means were independently recomputed from all four runs. Each final export
+was checked for finite PLY values, no DoG/mask fields, aligned geometry rows,
+and all29 rendered test views with matching per-view/aggregate metrics.
+All four cap_refinement.json records start at35001. Final anchor counts
+equal their refinement-boundary counts, and no CAP prune event exceeds35000.
+Frozen/current Python source, vendored backend and installed CUDA binary
+hashes match their pre-run records. Pipeline wall times were20.95-21.34min,
+including intermediate exports and final render/eval, not isolated timings.
+
+Versus CAP through40k (output/playroom_cap4_20261105/), mean changes are:
+  PSNR +0.0122523 dB; SSIM +0.00046216; LPIPS -0.00113676;
+  anchors +874; PLY +0.276184 MB (+1.265%);
+  deployment +0.442632 MB (+1.264%).
+This is a small mean quality improvement with a slightly larger model,
+not evidence of a robust PSNR gain. Sample PSNR standard deviations are
+0.12930 dB here versus0.04528 dB previously. The four runs are fixed-seed
+repeats with CUDA nondeterminism, not independent-seed replications.
+The schedule changes mask sampling/loss/pruning together and retains a
+different anchor population; do not attribute the difference to refinement
+alone or claim a matched-size comparison.
+
+Versus the newer no-CAP geometry baseline, PLY is69.026% smaller while
+PSNR is0.08356 dB lower and LPIPS is0.0123325 higher. That comparison still
+combines CAP with a renderer change; the renderer-only control remains unrun.
+
+Git history and duplicate-copy cleanup - 2026-11-06
+---------------------------------------------------
+Historical experiment source is now stored in this repository, under tags:
+  curvalloc-pre-cap-20261030  6193bb12f02c718c19761aa4ee95c32a2b8f3823
+  curvalloc-cap40k-20261105   bccd7495fdc4dcaab367e2fcb9abfaa8f4c15475
+  curvalloc-cap35k-20261106   41b2ff81ea6b2dcd2b3dea4c11478ce265283766
+The exact saved source files were recovered from Git into temporary folders
+and verified byte-for-byte before deleting the three output/code_snapshot
+copies. Each batch keeps code_git.json with its tag, commit and file hashes.
+Original provenance/commands retain their historical working paths; use
+code_git.json to locate their code now. Models, metrics, logs and environment
+records were not deleted or rewritten.
+
+These tags reconstruct the saved core sources and the recorded tracked-file
+diff on the original Git base. A historical untracked launcher absent from
+the saved files cannot be claimed recovered; per-run commands remain intact.
+The current launcher/build scripts are committed on local/cap-history.
+The shared main branch was not advanced; no commits or tags were pushed.
+
+Old backups/ and the three root .before/.pre-5090 files were already tracked
+and verified against curvalloc-original-20261029 before removal. Recover an
+individual historical file without recreating permanent backup directories:
+  git show curvalloc-pre-cap-20261030:scene/gaussian_model.py
+  git show curvalloc-original-20261029:backups/geometry_stability_20261028_101203/geometry_adaptive.py
+For a separate temporary checkout, only when needed:
+  git worktree add --detach /tmp/curvalloc-pre-cap curvalloc-pre-cap-20261030
+  git worktree remove /tmp/curvalloc-pre-cap
+Keep the repository's .git directory when migrating local history. Git is
+version storage, not a separate off-machine backup.
+
+New run_playroom4.py batches require committed source, pin a Git tag under
+experiments/<output-directory-name>, and record code_git.json. An isolated
+code_snapshot exists only during execution. After a successful check/run,
+the launcher verifies its contents against Git again and removes that copy.
+Failed or modified copies are retained for investigation, never blindly
+deleted. Completed output directories are rejected instead of overwritten.
+tests/test_code_version.py covers restore/cleanup, unchanged results, dirty
+source refusal, changed files/tags, extra-file protection and finished runs.
+
+Lossless inference export and renderer control - 2026-11-06
+----------------------------------------------------------
+scripts/export_deployment.py loads an existing final model, writes a separate
+deployment/ package, and checks all held-out rendered views. PLY/MLP/config
+files are hard links; the original training geometry cache is retained.
+Compact geometry version2 stores only GeometryState.generation inputs at
+their original precision, plus an anchor-order SHA256 instead of duplicate
+positions. No Gaussian selection/position operation or precision is changed.
+Full version1 caches and full training checkpoints remain supported. Compact
+caches are explicitly inference-only and reject training updates/resume.
+The exporter requires exact raw-float equality and identical recorded PNGs.
+Deploy MB follows PLY + geometry + networks; config bytes are reported
+separately as metadata_MB. A diagnostic output is not a training replicate.
+
+run_playroom4.py --raster-backend urban without --cap runs the renderer-only
+control. Each formal run also audits its compact deployment after eval.
+train.py now records Git source_version.json rather than copying backup/.
+The 12 per-run backup/ directories in the three historical full batches and
+playroom_geometry4_20261030/smoke1600/backup were also verified against every
+corresponding Git blob before removal. Their parent code_git.json records
+the recovery tag. These duplicate source copies totaled 27,181,595 bytes;
+models, renders, logs and metrics are unchanged.
+
+Optional geometry/error quality protection - 2026-11-06
+-------------------------------------------------------
+train.py --cap --cap_stop 35000 --cap_quality enables our proposed extension,
+not an original Urban-GS component and not a counterfactual deletion-loss
+estimator. With --cap_quality absent, the source-aligned CAP equations and
+pruning behavior are unchanged. No fixed-count growth cap is introduced.
+
+An anchor is eligible only when all of the following hold:
+  reliable geometry: valid and at least geometry_min_views observations;
+  structure: valid quadric curvature >= 0.5 OR edge >= geometry_edge_threshold;
+  reconstruction error: existing normalized multiview photo score >= 0.5;
+  CAP observation confidence: more than 10 nonzero-gradient observations.
+Curvature/photo thresholds have explicit CLI parameters. Photo is the
+existing robust-normalized multiview residual/support statistic, not raw
+pixel L1 or a measured PSNR loss from deleting the anchor. Geometry/edge
+scores are from CurvAlloc's existing rendered-depth estimator, not ground
+truth geometry. No held-out test image is used to make these decisions.
+
+While CAP is active, eligible anchors have their sampled training/refresh
+mask forced to one, and their CAP compression penalty removed. This avoids
+training a protected anchor as dropped while preventing its physical deletion.
+The ten-sample mask, native-opacity and full-view near-zero deletion paths
+all apply the same protection, but only if accumulated contribution is > 0.
+Completely noncontributing anchors remain deletable. Protection expires when
+the geometry/error/observation predicate becomes false; it is not permanent.
+After the 35k boundary, the existing fixed-anchor 5k refinement takes over.
+Inference already uses all surviving anchors, so this adds no deployment
+fields, networks, mask logits or geometry sidecar fields.
+
+cap_quality_audit.json records eligible sampled-anchor counts and deletion
+candidates/blocked/removed counts separately for all three pruning paths.
+Formal batch validation requires actual sampling protection and at least
+one blocked deletion, plus candidates = blocked + removed. A module that
+never activates is not accepted as a completed quality-protection experiment.
+Counters count events across training, not distinct anchors. Since this
+can retain more anchors, quality improvements alone do not establish a
+better rate-distortion tradeoff without reporting storage or matching size.
+
+Validation: 46 unit/integration tests passed on an idle RTX5090, none skipped.
+This includes original CAP loss/gradient/decision parity with quality off,
+eligible and ineligible anchors, protected mask gradients, all deletion
+filters, expiry when residual falls, visible-subset alignment, and checkpoint
+restoration/rejection of changed thresholds. Short 120-step train/render/eval
+and resume-from60 runs completed under output/cap_quality_validation_20261106/.
+They use resolution8 and SfM ratio128, and are NOT quality benchmarks. The
+short run's geometry never met the quality predicate; targeted CUDA tests
+exercise positive protection. Each full run must additionally demonstrate
+real activation through its formal audit before being reported as complete.
+
+Fresh renderer-only control completed - 2026-11-06
+------------------------------------------------
+output/playroom_urban_control4_20261106/ contains four completed 40k runs,
+GPUs0/3/4/5, --raster-backend urban, no CAP. All evaluated29 test views;
+all compact exports exactly matched raw rendering and recorded PNGs.
+Mean PSNR30.7680683136; SSIM0.8973377645; LPIPS0.2799628675;
+anchors232677.75; PLY73.528416 MB; compact deployment104.768262 MB.
+Use this same-backend control to isolate the CAP intervention, rather than
+attributing the whole native-to-CAP change to pruning. Different retained
+anchor populations still mean this is not a matched-storage comparison.
+
+Full quality-protection batch completed - 2026-11-06
+----------------------------------------------------
+output/playroom_cap_quality4_20261106/ contains four completed40k runs on
+GPUs0/3/4/5, CAP35k + frozen-membership refinement5k, with --cap_quality.
+All29 test views and lossless deployment audits passed for every run.
+Mean PSNR30.7178311348; SSIM0.8963546157; LPIPS0.2923209146;
+anchors70579.5; PLY22.305368 MB; compact deployment31.823822 MB.
+Every run activated sampling protection and blocked real deletion events.
+Final membership counts equal their35001 boundary counts; all counters and
+Git source manifests passed post-completion validation. Supervisor exited0.
+
+Versus CAP35k without protection: PSNR +0.1258912 dB and compact storage
++0.278721 MB (+0.8836%); SSIM slightly lower, LPIPS slightly better. Versus
+the Urban-renderer no-CAP control: PSNR -0.0502372 dB, LPIPS +0.0123580,
+and compact deployment -69.6246%. Retain as a compression option, not as a
+lossless quality improvement. Four seed0 repeats and unequal model sizes
+do not establish statistical significance or a matched-budget advantage.
+
+REPORT.txt and comparison_all_runs.csv/comparison_means.csv in that output
+directory provide all20 formal runs and consistent compact-size comparisons.
+They supersede the older full-cache deployment totals above for inference
+storage comparison; original measurements are preserved as historical data.
+The quality run includes a user-requested stop/resume pause; do not use its
+pipeline elapsed time as an isolated training-speed benchmark.

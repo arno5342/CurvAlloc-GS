@@ -1,0 +1,14 @@
+Source: https://github.com/WZ-CS/HiCo-GS
+Commit: a9f30393e977e14a5d9ceda13cea0687ce862271
+Original directory: submodules/diff-gaussian-rasterization
+
+The CUDA/C++ kernels and Python autograd wrapper are unchanged. Only the
+Python package directory and three names in setup.py were renamed to
+hico_diff_gaussian_rasterization to coexist with the existing native and
+Urban renderers. Original distributed helper functions remain inside this
+small vendored extension; no city training/distribution Python stack is
+imported into CurvAlloc. License: ../../utils/HICO_LICENSE.md.
+
+Build: bash scripts/build_extensions.sh --hico
+Current environment: Torch2.10, CUDA12.8, GCC12, RTX5090(sm_120).
+The original source is kept pristine in github_repository/HiCo-GS.

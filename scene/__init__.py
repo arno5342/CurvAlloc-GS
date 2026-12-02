@@ -30,6 +30,7 @@ class Scene:
         self.model_path = args.model_path
         self.loaded_iter = None
         self.gaussians = gaussians
+        self.gaussians.configure_clca(args)
         self.resolution_scales = resolution_scales
 
         if load_iteration:
@@ -101,6 +102,7 @@ class Scene:
         geometry_ply = os.path.join(self.model_path, 'point_cloud',
                                    'iteration_' + str(self.loaded_iter), 'point_cloud.ply') if self.loaded_iter else None
         self.gaussians.configure_geometry(args, geometry_ply)
+        self.gaussians.configure_cap(args)
 
     def save_ply(self, pcd, ratio, path):
         points = torch.tensor(pcd.points[::ratio]).float().cuda()

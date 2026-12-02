@@ -1,0 +1,116 @@
+HiCo-GS source modules in CurvAlloc-GS
+====================================
+Official repository: https://github.com/WZ-CS/HiCo-GS
+Local pristine clone: ../github_repository/HiCo-GS
+Pinned source: a9f30393e977e14a5d9ceda13cea0687ce862271
+Source license: Gaussian-Splatting research/evaluation-only license,
+copied in utils/HICO_LICENSE.md. This is a module transplant, not a
+reproduction of HiCo-GS city-scale data/distributed training.
+
+CLCA
+----
+utils/hico_clca.py copies _apply_cross_level_context from the official
+gaussian_renderer/__init__.py unchanged apart from trailing whitespace.
+This is global mean context per visible LOD, not local parent/child lookup.
+Missing neighbors use the current level, including single-level views.
+The original feature residual and feat_dim*3 -> feat_dim -> feat_dim ReLU
+network are retained. At32 feature dimensions this is96 ->32 ->32.
+The insertion point is before feature-bank and opacity/covariance/color
+decoding. Training, evaluation, CAP refresh and geometry updates share it.
+Optimization uses the existing color MLP learning-rate schedule, as upstream.
+--clca defaults off and does not allocate a network or consume extra RNG
+when disabled. Checkpoints/configs/PLY reload preserve or validate the flag;
+context_mlp.pt is mandatory for enabled models and part of deployment size.
+No additional per-anchor PLY field is introduced.
+
+CLCA pruning diagnostics compare layer feature means within the last
+training view's visible set before/after each actual deletion. They do not
+change CAP scores or pruning decisions; context has indirect influence on
+other anchors that CAP's direct-contribution score may not capture.
+
+Experiment protocol
+-------------------
+Stage1: four fresh40k Playroom runs for each of noCAP, CAP, CLCA, CAP+CLCA.
+All use Urban RGB rasterization, original geometry, lambda_dssim=.20,
+progressive training and four seed0 CUDA-nondeterministic repeats.
+CAP groups retain --cap_quality --cap_stop35000, matching the30.7178 batch.
+Non-CAP uses the same newer CurvAlloc geometry code with CAP completely off.
+These are not old CurvAlloc_GS_v1 lambda=.19/final100k experiments.
+Stage2: choose the most useful Stage1 configuration on measured quality and
+PLY size, then add complete official DNGC for four fresh runs. Record the
+selection and rationale before Stage2, not after seeing its results.
+MEM means decimal MB of point_cloud.ply only, as in the stable-version table.
+Required geometry and networks remain separately audited, never silently
+omitted from full-deployment accounting. No result is considered complete
+without full eval, correct reload, actual module activation and Git source
+provenance. Code changes are versioned, not copied into permanent backups.
+
+Preflight:49 unit/integration tests passed on an idle RTX5090, none skipped.
+The official CLCA function's executable AST, outputs and input/network
+gradients match, including single/missing/empty levels. CUDA tests cover
+context optimization/scheduling, physical pruning, checkpoint and TorchScript
+reload. A120-step Playroom lifecycle and resume-from60 both completed eval
+and exact29-view compact export checks under output/hico_validation_20261106.
+These resolution8/ratio128 smoke runs are diagnostics, not benchmark results.
+
+DNGC
+----
+utils/hico_dngc.py copies all four official geo_regularization functions
+and the depth-to-camera-normal helpers from HiCo utils/graphics_utils.py.
+quaternion_to_matrix is copied from the official PyTorch3D v0.3.0 dependency
+used by HiCo; its separate BSD license is in utils/PYTORCH3D_LICENSE.txt.
+No normal, plane-distance, or depth formula is replaced with a proxy.
+
+gaussian_renderer/hico.py is a single-camera interface adapter. It uses
+HiCo's original CUDA forward/backward for alpha-composited camera-frame
+minimum-axis normals, plane distance, alpha, and plane depth. Normals from
+that differentiable plane depth use the original finite-difference routine.
+The same generated Gaussians and sampled CAP mask enter the geometry pass.
+HiCo's fewer-than10-generated-Gaussians guard is preserved. Rendered RGB from
+this auxiliary pass supplies the detached edge weights, as in the source.
+
+The existing Urban RGB/CAP rasterization is NOT replaced. DNGC is an extra
+training-only geometric render, so CAP's original pixel/contribution and
+recoverable-zero-mask RGB gradients remain intact. The HiCo branch applies
+the same sampled mask to opacity; it has HiCo's own alpha threshold/backward,
+not Urban's special zero-mask backward. This is an explicit interface
+adaptation, not a claim to reproduce a combined upstream Urban/HiCo system.
+Direct GPU comparisons verify the adapter against official render_final.
+The RGB outputs and CAP contribution statistics are bitwise unchanged by
+enabling the extra branch at fixed parameters and mask RNG.
+
+After backward, HiCo's NDC screen gradient is converted into Urban's pixel
+units and added only to retained density-control statistics. This prevents
+silently excluding the geometry loss from densification/CAP observation
+statistics. Parameter gradients already include both branches and are not
+modified or counted twice. Geometry-cache updates and inference retain the
+existing render path; the loss is never computed from detached cached depth.
+
+--dngc enables the three source losses with weights0.05/0.01/0.01, starting
+strictly after10k with10k linear warmup. Edge sensitivity remains10, with
+rendered-image edge weights and plane-distance (NOT plain-depth) smoothness.
+It adds no inference field or network. Checkpoint configuration is validated;
+audit counters require all three terms and actual screen gradients to fire.
+No extra HiCo DPT, legacy single/multiview photometric, city partitioning or
+multi-machine facilities are included; they are outside the two requested
+CLCA/DNGC modules. HiCo's30k city profile is not our40k Playroom experiment.
+
+Reproduce modules:
+  bash scripts/build_extensions.sh --hico
+  CUDA_VISIBLE_DEVICES=0 bash single_train_geo.sh --clca Playroom
+  CUDA_VISIBLE_DEVICES=0 bash single_train_geo.sh --cap-quality --clca Playroom
+  CUDA_VISIBLE_DEVICES=0 bash single_train_geo.sh --cap-quality --dngc Playroom
+The selected Stage2 combination will be recorded in the experiment report.
+
+DNGC integration preflight:57 unit/CUDA tests passed, no skips. The copied
+geometry/loss executable ASTs and CUDA sources match upstream; real reference
+render_final outputs and backward gradients are covered. A120-step
+CAP+CLCA+DNGC train/eval/export and resume-from60 both passed, including
+all29 reloaded/compact views. Full runs retain the documented10k schedule.
+
+scripts/benchmark_fps.py times the complete inference path on a single
+otherwise-idle GPU: LOD, prefilter, decoders, geometry and rasterization.
+It excludes loading and disk IO, warms up two full test-camera passes, then
+measures five passes with CPU wall time and per-frame CUDA synchronization.
+Other GPU processes are rejected at pass boundaries. Timing metadata and
+per-view durations are retained; the benchmark does not retrain models.

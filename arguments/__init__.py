@@ -51,6 +51,9 @@ class ModelParams(ParamGroup):
         self.feat_dim = 32
         self.n_offsets = 10
         self.fork = 2
+        self.cap = False
+        self.clca = False
+        self.raster_backend = 'native'
 
         self.use_feat_bank = False
         self._source_path = ""
@@ -95,6 +98,13 @@ class ModelParams(ParamGroup):
     def extract(self, args):
         g = super().extract(args)
         g.source_path = os.path.abspath(g.source_path)
+        g.cap = bool(getattr(g, 'cap', False))
+        g.clca = bool(getattr(g, 'clca', False))
+        g.raster_backend = getattr(g, 'raster_backend', None) or 'native'
+        if g.raster_backend not in ('native', 'urban'):
+            raise ValueError('raster_backend must be native or urban')
+        if g.cap:
+            g.raster_backend = 'urban'
         return g
 
 class PipelineParams(ParamGroup):
@@ -153,6 +163,12 @@ class OptimizationParams(ParamGroup):
 
         self.percent_dense = 0.01
         self.lambda_dssim = 0.2
+        self.dngc = False
+        self.dngc_from = 10000
+        self.dngc_warmup = 10000
+        self.dngc_lambda_nc = 0.05
+        self.dngc_lambda_ns = 0.01
+        self.dngc_lambda_ds = 0.01
         
         # for anchor densification
         self.start_stat = 500
@@ -166,6 +182,19 @@ class OptimizationParams(ParamGroup):
         self.min_opacity = 0.005
         self.success_threshold = 0.8
         self.densify_grad_threshold = 0.0002
+
+        # Urban-GS CAP defaults (real/road); stage boundaries follow this trainer.
+        self.lambda_mask = 0.003
+        self.mask_score_lr = 0.01
+        self.weights_scale = 3.0
+        self.cap_start = 3000
+        self.cap_stop = 0  # 0 keeps the original full-training CAP schedule.
+        self.cap_growing_interval = 300
+        self.cap_prune_interval = 1000
+        self.cap_refresh_interval = 5000
+        self.cap_quality = False
+        self.cap_quality_curvature = 0.5
+        self.cap_quality_photo = 0.5
 
         super().__init__(parser, "Optimization Parameters")
 

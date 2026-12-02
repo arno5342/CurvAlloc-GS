@@ -3,36 +3,48 @@
 set -euo pipefail
 
 PROJECT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-DATA_ROOT="${DATA_ROOT:-${HOME}/AD/dataset/db}"
-PYTHON_BIN="${PYTHON_BIN:-/mnt/nvme1n1/zhutianchi/miniconda/envs/octree-gs/bin/python}"
-OUTPUT_ROOT="${OUTPUT_ROOT:-${PROJECT_DIR}/outputs/db}"
+DATA_ROOT="${DATA_ROOT:-${PROJECT_DIR}/../dataset/deepblender}"
+PYTHON_BIN="${PYTHON_BIN:-${PROJECT_DIR}/../miniconda3/envs/CurvAlloc_GS/bin/python}"
+OUTPUT_ROOT="${OUTPUT_ROOT:-${PROJECT_DIR}/output/db}"
 EXP_NAME="${EXP_NAME:-geometry_adaptive}"
 PORT="${PORT:-$((10000 + $$ % 40000))}"
 RUN_ID="$(date +%Y-%m-%d_%H-%M-%S)_$$"
 dry_run=false
+cap=false
+cap_quality=false
+clca=false
+dngc=false
 scenes=()
 
 usage() {
     cat <<'EOF'
-Usage: bash single_train_geo.sh [--dry-run] SCENE
+Usage: bash single_train_geo.sh [--dry-run] [--cap|--cap-quality] [--clca] [--dngc] SCENE
 Examples:
   bash single_train_geo.sh drjohnson
+  bash single_train_geo.sh --cap Playroom
   bash single_train_geo.sh boats --dry-run
   DATA_ROOT=/path/to/dataset bash single_train_geo.sh playroom
 
-SCENE is a directory name under DATA_ROOT (default: ~/AD/dataset/db).
+SCENE is a directory name under DATA_ROOT (default: ../dataset/deepblender).
 Runs 40000 training iterations, then renders and evaluates the test split.
 Every invocation starts fresh in a new output directory, even for a completed
 scene. Existing results are preserved. This script does not resume checkpoints.
-Geometry uses rendered depth. GPU selection is automatic (--gpu -1).
+Geometry uses rendered depth. Select a GPU with CUDA_VISIBLE_DEVICES.
 Environment overrides: DATA_ROOT, PYTHON_BIN, OUTPUT_ROOT, EXP_NAME, PORT.
 --dry-run validates paths and prints the command without starting training.
+--cap enables the complete Urban-GS CAP path and its custom renderer.
+--cap-quality enables CAP with geometry/error protection and35k+5k refinement.
+--clca and --dngc enable the source-aligned HiCo modules, using Urban RGB.
 EOF
 }
 
 for arg in "$@"; do
     case "$arg" in
         --dry-run) dry_run=true ;;
+        --cap) cap=true ;;
+        --cap-quality) cap=true; cap_quality=true ;;
+        --clca) clca=true ;;
+        --dngc) dngc=true ;;
         -h|--help) usage; exit 0 ;;
         -*) printf 'Unknown option: %s\n' "$arg" >&2; exit 2 ;;
         *) scenes+=("$arg") ;;
@@ -44,6 +56,12 @@ if ((${#scenes[@]} != 1)); then
     exit 2
 fi
 scene="${scenes[0]}"
+if [[ "$EXP_NAME" == "geometry_adaptive" ]]; then
+    if "$cap"; then EXP_NAME+="_cap"; fi
+    if "$cap_quality"; then EXP_NAME+="_quality35k"; fi
+    if "$clca"; then EXP_NAME+="_clca"; fi
+    if "$dngc"; then EXP_NAME+="_dngc"; fi
+fi
 [[ "$scene" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || { printf 'Invalid scene name: %s\n' "$scene" >&2; exit 2; }
 [[ "$PORT" =~ ^[0-9]{1,5}$ ]] && ((10#$PORT >= 1024 && 10#$PORT <= 65535)) || { printf 'Invalid PORT\n' >&2; exit 2; }
 
@@ -69,6 +87,13 @@ cmd=("$PYTHON_BIN" -u train.py
     --geometry_interval 500 --geometry_views 4
     --geometry_max_anchors 16384 --geometry_chunk 256
 )
+if "$cap"; then
+    cmd+=(--cap)
+fi
+if "$cap_quality"; then cmd+=(--cap_quality --cap_stop 35000); fi
+if "$clca"; then cmd+=(--clca); fi
+if "$dngc"; then cmd+=(--dngc); fi
+if "$clca" || "$dngc"; then cmd+=(--raster_backend urban); fi
 printf 'Scene: %s\nOutput: %s\n' "$scene" "$model_path"
 printf '%q ' "${cmd[@]}"
 printf '\n'

@@ -1,0 +1,181 @@
+--- a/cuda_rasterizer/backward.cu
++++ b/cuda_rasterizer/backward.cu
+@@ -159,7 +159,7 @@
+ 
+ 
+ // Backward version of the rendering procedure.
+-template <uint32_t C>
++template <uint32_t C, bool AUX>
+ __global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
+ renderCUDA(
+ 	const uint2* __restrict__ ranges,
+@@ -221,15 +221,16 @@
+ 	float accum_rec[C] = { 0 };
+ 	float dL_dpixel[C];
+ 
+-#if RENDER_AXUTILITY
+ 	float dL_dreg;
+ 	float dL_ddepth;
+ 	float dL_daccum;
+ 	float dL_dnormal2D[3];
+-	const int median_contributor = inside ? n_contrib[pix_id + H * W] : 0;
++	int median_contributor = 0;
+ 	float dL_dmedian_depth;
+ 	float dL_dmax_dweight;
+ 
++	if constexpr (AUX) {
++		median_contributor = inside ? n_contrib[pix_id + H * W] : 0;
+ 	if (inside) {
+ 		dL_ddepth = dL_depths[DEPTH_OFFSET * H * W + pix_id];
+ 		dL_daccum = dL_depths[ALPHA_OFFSET * H * W + pix_id];
+@@ -241,6 +242,7 @@
+ 		// dL_dmax_dweight = dL_depths[MEDIAN_WEIGHT_OFFSET * H * W + pix_id];
+ 	}
+ 
++	}
+ 	// for compute gradient with respect to depth and normal
+ 	float last_depth = 0;
+ 	float last_normal[3] = { 0 };
+@@ -248,11 +250,13 @@
+ 	float accum_alpha_rec = 0;
+ 	float accum_normal_rec[3] = {0};
+ 	// for compute gradient with respect to the distortion map
+-	const float final_D = inside ? final_Ts[pix_id + H * W] : 0;
+-	const float final_D2 = inside ? final_Ts[pix_id + 2 * H * W] : 0;
++	float final_D = 0, final_D2 = 0;
++	if constexpr (AUX) {
++	final_D = inside ? final_Ts[pix_id + H * W] : 0;
++	final_D2 = inside ? final_Ts[pix_id + 2 * H * W] : 0;
++	}
+ 	const float final_A = 1 - T_final;
+ 	float last_dL_dT = 0;
+-#endif
+ 
+ 	if (inside){
+ 		for (int i = 0; i < C; i++)
+@@ -360,7 +364,7 @@
+ 
+ 			float dL_dz = 0.0f;
+ 			float dL_dweight = 0;
+-#if RENDER_AXUTILITY
++if constexpr (AUX) {
+ 			const float m_d = far_n / (far_n - near_n) * (1 - near_n / c_d);
+ 			const float dmd_dd = (far_n * near_n) / ((far_n - near_n) * c_d * c_d);
+ 			if (contributor == median_contributor-1) {
+@@ -395,7 +399,7 @@
+ 				dL_dalpha += (normal[ch] - accum_normal_rec[ch]) * dL_dnormal2D[ch];
+ 				addSurfelGradient((&dL_dnormal3D[global_id * 3 + ch]), alpha * T * dL_dnormal2D[ch]);
+ 			}
+-#endif
++}
+ 
+ 			dL_dalpha *= T;
+ 			// Update last alpha (to be used in the next iteration)
+@@ -411,9 +415,7 @@
+ 
+ 			// Helpful reusable temporary variables
+ 			const float dL_dG = nor_o.w * dL_dalpha;
+-#if RENDER_AXUTILITY
+-			dL_dz += alpha * T * dL_ddepth; 
+-#endif
++if constexpr (AUX) dL_dz += alpha * T * dL_ddepth;
+ 
+ 			if (rho3d <= rho2d) {
+ 				// Update gradients w.r.t. covariance of Gaussian 3x3 (T)
+@@ -452,10 +454,12 @@
+ 				const float dG_ddely = -G * FilterInvSquare * d.y;
+ 				addSurfelGradient(&dL_dmean2D[global_id].x, dL_dG * dG_ddelx); // not scaled
+ 				addSurfelGradient(&dL_dmean2D[global_id].y, dL_dG * dG_ddely); // not scaled
+-				// // Propagate the gradients of depth
++				if constexpr (AUX) {
++				// Propagate the gradients of depth
+ 				addSurfelGradient(&dL_dtransMat[global_id * 9 + 6],  s.x * dL_dz);
+ 				addSurfelGradient(&dL_dtransMat[global_id * 9 + 7],  s.y * dL_dz);
+ 				addSurfelGradient(&dL_dtransMat[global_id * 9 + 8],  dL_dz);
++				}
+ 			}
+ 
+ 			// Update gradients w.r.t. opacity of the Gaussian
+@@ -729,7 +733,8 @@
+ 	float* dL_dopacity,
+ 	float* dL_dcolors)
+ {
+-	renderCUDA<NUM_CHANNELS> << <grid, block >> >(
++	if (RENDER_AXUTILITY && dL_depths != nullptr) {
++	renderCUDA<NUM_CHANNELS, true> << <grid, block >> >(
+ 		ranges,
+ 		point_list,
+ 		W, H,
+@@ -750,4 +755,27 @@
+ 		dL_dopacity,
+ 		dL_dcolors
+ 		);
++	} else {
++	renderCUDA<NUM_CHANNELS, false> << <grid, block >> >(
++		ranges,
++		point_list,
++		W, H,
++		focal_x, focal_y,
++		bg_color,
++		means2D,
++		normal_opacity,
++		transMats,
++		colors,
++		depths,
++		final_Ts,
++		n_contrib,
++		dL_dpixels,
++		dL_depths,
++		dL_dtransMat,
++		dL_dmean2D,
++		dL_dnormal3D,
++		dL_dopacity,
++		dL_dcolors
++		);
++	}
+ }
+--- a/diff_surfel_rasterization/__init__.py
++++ b/diff_surfel_rasterization/__init__.py
+@@ -9,7 +9,10 @@
+ # For inquiries contact  george.drettakis@inria.fr
+ #
+ 
++import os
+ from typing import NamedTuple
++
++RGB_BACKWARD = os.environ.get('DTU_RGB_BACKWARD') == '1'
+ import torch.nn as nn
+ import torch
+ from . import _C
+@@ -92,6 +95,8 @@
+             num_rendered, color, depth, radii, geomBuffer, binningBuffer, imgBuffer = _C.rasterize_gaussians(*args)
+ 
+         # Keep relevant tensors for backward
++        if RGB_BACKWARD:
++            ctx.set_materialize_grads(False)
+         ctx.raster_settings = raster_settings
+         ctx.num_rendered = num_rendered
+         ctx.save_for_backward(colors_precomp, means3D, scales, rotations, cov3Ds_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer)
+@@ -104,6 +109,11 @@
+         num_rendered = ctx.num_rendered
+         raster_settings = ctx.raster_settings
+         colors_precomp, means3D, scales, rotations, cov3Ds_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer = ctx.saved_tensors
++
++        if grad_out_color is None:
++            grad_out_color = means3D.new_zeros((3, raster_settings.image_height, raster_settings.image_width))
++        if grad_depth is None:
++            grad_depth = means3D.new_empty(0)
+ 
+         # Restructure args as C++ method expects them
+         args = (raster_settings.bg,
+--- a/rasterize_points.cu
++++ b/rasterize_points.cu
+@@ -216,7 +216,7 @@
+ 	  reinterpret_cast<char*>(binningBuffer.contiguous().data_ptr()),
+ 	  reinterpret_cast<char*>(imageBuffer.contiguous().data_ptr()),
+ 	  dL_dout_color.contiguous().data<float>(),
+-	  dL_dout_others.contiguous().data<float>(),
++	  dL_dout_others.defined() && dL_dout_others.numel() ? dL_dout_others.contiguous().data<float>() : nullptr,
+ 	  dL_dmeans2D.contiguous().data<float>(),
+ 	  dL_dnormal.contiguous().data<float>(),  
+ 	  dL_dopacity.contiguous().data<float>(),

@@ -1,0 +1,91 @@
+--- a/cuda_rasterizer/backward.cu
++++ b/cuda_rasterizer/backward.cu
+@@ -14,6 +14,25 @@
+ #include <cooperative_groups.h>
+ #include <cooperative_groups/reduce.h>
+ namespace cg = cooperative_groups;
++
++// Combine updates only when the full warp reaches the same destination.
++__device__ __forceinline__ void addSurfelGradient(float* destination, float value) {
++    constexpr unsigned full_warp = 0xffffffffu;
++    const unsigned active = __activemask();
++    int same = 0;
++    if (active == full_warp)
++        __match_all_sync(full_warp, reinterpret_cast<unsigned long long>(destination), &same);
++    if (!same) {
++        atomicAdd(destination, value);
++        return;
++    }
++    for (int offset = 16; offset > 0; offset /= 2)
++        value += __shfl_down_sync(full_warp, value, offset);
++    const unsigned lane = (threadIdx.y * blockDim.x + threadIdx.x) % 32;
++    if (lane == 0)
++        atomicAdd(destination, value);
++}
++
+ 
+ // Backward pass for conversion of spherical harmonics to RGB for
+ // each Gaussian.
+@@ -336,7 +355,7 @@
+ 				// Update the gradients w.r.t. color of the Gaussian. 
+ 				// Atomic, since this pixel is just one of potentially
+ 				// many that were affected by this Gaussian.
+-				atomicAdd(&(dL_dcolors[global_id * C + ch]), dchannel_dcolor * dL_dchannel);
++				addSurfelGradient(&(dL_dcolors[global_id * C + ch]), dchannel_dcolor * dL_dchannel);
+ 			}
+ 
+ 			float dL_dz = 0.0f;
+@@ -374,7 +393,7 @@
+ 				accum_normal_rec[ch] = last_alpha * last_normal[ch] + (1.f - last_alpha) * accum_normal_rec[ch];
+ 				last_normal[ch] = normal[ch];
+ 				dL_dalpha += (normal[ch] - accum_normal_rec[ch]) * dL_dnormal2D[ch];
+-				atomicAdd((&dL_dnormal3D[global_id * 3 + ch]), alpha * T * dL_dnormal2D[ch]);
++				addSurfelGradient((&dL_dnormal3D[global_id * 3 + ch]), alpha * T * dL_dnormal2D[ch]);
+ 			}
+ #endif
+ 
+@@ -418,29 +437,29 @@
+ 
+ 
+ 				// Update gradients w.r.t. 3D covariance (3x3 matrix)
+-				atomicAdd(&dL_dtransMat[global_id * 9 + 0],  dL_dTu.x);
+-				atomicAdd(&dL_dtransMat[global_id * 9 + 1],  dL_dTu.y);
+-				atomicAdd(&dL_dtransMat[global_id * 9 + 2],  dL_dTu.z);
+-				atomicAdd(&dL_dtransMat[global_id * 9 + 3],  dL_dTv.x);
+-				atomicAdd(&dL_dtransMat[global_id * 9 + 4],  dL_dTv.y);
+-				atomicAdd(&dL_dtransMat[global_id * 9 + 5],  dL_dTv.z);
+-				atomicAdd(&dL_dtransMat[global_id * 9 + 6],  dL_dTw.x);
+-				atomicAdd(&dL_dtransMat[global_id * 9 + 7],  dL_dTw.y);
+-				atomicAdd(&dL_dtransMat[global_id * 9 + 8],  dL_dTw.z);
++				addSurfelGradient(&dL_dtransMat[global_id * 9 + 0],  dL_dTu.x);
++				addSurfelGradient(&dL_dtransMat[global_id * 9 + 1],  dL_dTu.y);
++				addSurfelGradient(&dL_dtransMat[global_id * 9 + 2],  dL_dTu.z);
++				addSurfelGradient(&dL_dtransMat[global_id * 9 + 3],  dL_dTv.x);
++				addSurfelGradient(&dL_dtransMat[global_id * 9 + 4],  dL_dTv.y);
++				addSurfelGradient(&dL_dtransMat[global_id * 9 + 5],  dL_dTv.z);
++				addSurfelGradient(&dL_dtransMat[global_id * 9 + 6],  dL_dTw.x);
++				addSurfelGradient(&dL_dtransMat[global_id * 9 + 7],  dL_dTw.y);
++				addSurfelGradient(&dL_dtransMat[global_id * 9 + 8],  dL_dTw.z);
+ 			} else {
+ 				// // Update gradients w.r.t. center of Gaussian 2D mean position
+ 				const float dG_ddelx = -G * FilterInvSquare * d.x;
+ 				const float dG_ddely = -G * FilterInvSquare * d.y;
+-				atomicAdd(&dL_dmean2D[global_id].x, dL_dG * dG_ddelx); // not scaled
+-				atomicAdd(&dL_dmean2D[global_id].y, dL_dG * dG_ddely); // not scaled
++				addSurfelGradient(&dL_dmean2D[global_id].x, dL_dG * dG_ddelx); // not scaled
++				addSurfelGradient(&dL_dmean2D[global_id].y, dL_dG * dG_ddely); // not scaled
+ 				// // Propagate the gradients of depth
+-				atomicAdd(&dL_dtransMat[global_id * 9 + 6],  s.x * dL_dz);
+-				atomicAdd(&dL_dtransMat[global_id * 9 + 7],  s.y * dL_dz);
+-				atomicAdd(&dL_dtransMat[global_id * 9 + 8],  dL_dz);
++				addSurfelGradient(&dL_dtransMat[global_id * 9 + 6],  s.x * dL_dz);
++				addSurfelGradient(&dL_dtransMat[global_id * 9 + 7],  s.y * dL_dz);
++				addSurfelGradient(&dL_dtransMat[global_id * 9 + 8],  dL_dz);
+ 			}
+ 
+ 			// Update gradients w.r.t. opacity of the Gaussian
+-			atomicAdd(&(dL_dopacity[global_id]), G * dL_dalpha);
++			addSurfelGradient(&(dL_dopacity[global_id]), G * dL_dalpha);
+ 		}
+ 	}
+ }

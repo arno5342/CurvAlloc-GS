@@ -99,6 +99,11 @@ def invalid_training_gradients(loss, optimizer, screen_grad=None):
 
 
 def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from, wandb=None, logger=None, ply_path=None):
+    train_ssim = ssim
+    if os.environ.get("OCTREE2DGS_FUSED_SSIM") == "1":
+        from speedup.loss import training_ssim
+        train_ssim = training_ssim
+
     plane_constraint = PlaneConstraint(opt)
     first_iter = 0
     tb_writer = prepare_output_and_logger(dataset)
@@ -175,7 +180,7 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
         gt_image = viewpoint_cam.original_image.cuda()
         Ll1 = l1_loss(image, gt_image)
 
-        ssim_loss = (1.0 - ssim(image, gt_image))
+        ssim_loss = (1.0 - train_ssim(image, gt_image))
         if scaling.shape[0] > 0:
             scaling_reg = scaling.prod(dim=1).mean()
         else:

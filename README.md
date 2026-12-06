@@ -2,6 +2,10 @@
 
 Octree anchors generate oriented 2D Gaussian disks. Each anchor stores three offset scales and two base tangent scales. Each generated primitive has two radii and a quaternion. The training size penalty uses the product of the tangent radii. The plane orientation loss aligns the quaternion's local Z axis to the world-space PCA normal. Initialize new runs from the scene point cloud. Previous ellipsoid checkpoints use a different scale and MLP layout.
 
+## DTU training acceleration
+
+See [DTU training acceleration](speedup/README.md) for the CUDA changes, build instructions, and validation protocol.
+
 ## Train and render
 
 ```bash

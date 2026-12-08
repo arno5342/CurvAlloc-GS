@@ -1,0 +1,203 @@
+--- a/cuda_rasterizer/backward.cu
++++ b/cuda_rasterizer/backward.cu
+@@ -38,6 +38,63 @@
+ }
+ 
+ 
++
++// A shuffle tree can sum a contiguous run without rank-to-lane lookups.
++// For a mask with holes, keep the original atomic path.
++template<unsigned MIN_LANES>
++struct GradientWarp
++{
++    unsigned mask;
++    unsigned lane;
++    unsigned first;
++    unsigned end;
++    bool combine;
++
++    __device__ __forceinline__ explicit GradientWarp(int surfel)
++        : mask(__activemask()), lane((threadIdx.y * blockDim.x + threadIdx.x) % 32),
++          first(0), end(0), combine(false)
++    {
++        first = __ffs(mask) - 1;
++        end = 32 - __clz(mask);
++        const unsigned size = end - first;
++        if (size >= MIN_LANES && size == __popc(mask))
++        {
++            int same = 0;
++            __match_all_sync(mask, surfel, &same);
++            combine = same != 0;
++        }
++    }
++
++    __device__ __forceinline__ void add(float* destination, float value) const
++    {
++        if (!combine)
++        {
++            atomicAdd(destination, value);
++            return;
++        }
++        #pragma unroll
++        for (int offset = 16; offset > 0; offset /= 2)
++        {
++            // Read a participating lane even at the right edge of the run.
++            const unsigned source = lane + offset;
++            const float other = __shfl_sync(mask, value, source < end ? source : lane);
++            if (source < end)
++                value += other;
++        }
++        if (lane == first)
++            atomicAdd(destination, value);
++    }
++};
++template<>
++struct GradientWarp<0>
++{
++    __device__ __forceinline__ explicit GradientWarp(int) {}
++    __device__ __forceinline__ void add(float* destination, float value) const
++    {
++        addSurfelGradient(destination, value);
++    }
++};
++
+ // Backward pass for conversion of spherical harmonics to RGB for
+ // each Gaussian.
+ __device__ void computeColorFromSH(int idx, int deg, int max_coeffs, const glm::vec3* means, glm::vec3 campos, const float* shs, const bool* clamped, const glm::vec3* dL_dcolor, glm::vec3* dL_dmeans, glm::vec3* dL_dshs)
+@@ -163,7 +220,7 @@
+ 
+ 
+ // Backward version of the rendering procedure.
+-template <uint32_t C, bool AUX, bool EARLY, bool COUNT = false>
++template <uint32_t C, bool AUX, bool EARLY, bool COUNT = false, unsigned MIN_LANES = 0>
+ __global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
+ renderCUDA(
+ 	const uint2* __restrict__ ranges,
+@@ -365,6 +422,7 @@
+ 			// pair).
+ 			float dL_dalpha = 0.0f;
+ 			const int global_id = collected_id[j];
++			const GradientWarp<MIN_LANES> color_warp(global_id);
+ 			for (int ch = 0; ch < C; ch++)
+ 			{
+ 				const float c = collected_colors[ch * BLOCK_SIZE + j];
+@@ -377,7 +435,7 @@
+ 				// Update the gradients w.r.t. color of the Gaussian. 
+ 				// Atomic, since this pixel is just one of potentially
+ 				// many that were affected by this Gaussian.
+-				addSurfelGradient(&(dL_dcolors[global_id * C + ch]), dchannel_dcolor * dL_dchannel);
++				color_warp.add(&(dL_dcolors[global_id * C + ch]), dchannel_dcolor * dL_dchannel);
+ 			}
+ 
+ 			float dL_dz = 0.0f;
+@@ -411,11 +469,12 @@
+ 			dL_dalpha += (1 - accum_alpha_rec) * dL_daccum;
+ 
+ 			// Propagate gradients to per-Gaussian normals
++			const GradientWarp<MIN_LANES> normal_warp(global_id);
+ 			for (int ch = 0; ch < 3; ch++) {
+ 				accum_normal_rec[ch] = last_alpha * last_normal[ch] + (1.f - last_alpha) * accum_normal_rec[ch];
+ 				last_normal[ch] = normal[ch];
+ 				dL_dalpha += (normal[ch] - accum_normal_rec[ch]) * dL_dnormal2D[ch];
+-				addSurfelGradient((&dL_dnormal3D[global_id * 3 + ch]), alpha * T * dL_dnormal2D[ch]);
++				normal_warp.add((&dL_dnormal3D[global_id * 3 + ch]), alpha * T * dL_dnormal2D[ch]);
+ 			}
+ }
+ 
+@@ -457,31 +516,34 @@
+ 
+ 
+ 				// Update gradients w.r.t. 3D covariance (3x3 matrix)
+-				addSurfelGradient(&dL_dtransMat[global_id * 9 + 0],  dL_dTu.x);
+-				addSurfelGradient(&dL_dtransMat[global_id * 9 + 1],  dL_dTu.y);
+-				addSurfelGradient(&dL_dtransMat[global_id * 9 + 2],  dL_dTu.z);
+-				addSurfelGradient(&dL_dtransMat[global_id * 9 + 3],  dL_dTv.x);
+-				addSurfelGradient(&dL_dtransMat[global_id * 9 + 4],  dL_dTv.y);
+-				addSurfelGradient(&dL_dtransMat[global_id * 9 + 5],  dL_dTv.z);
+-				addSurfelGradient(&dL_dtransMat[global_id * 9 + 6],  dL_dTw.x);
+-				addSurfelGradient(&dL_dtransMat[global_id * 9 + 7],  dL_dTw.y);
+-				addSurfelGradient(&dL_dtransMat[global_id * 9 + 8],  dL_dTw.z);
++				const GradientWarp<MIN_LANES> disk_warp(global_id);
++				disk_warp.add(&dL_dtransMat[global_id * 9 + 0],  dL_dTu.x);
++				disk_warp.add(&dL_dtransMat[global_id * 9 + 1],  dL_dTu.y);
++				disk_warp.add(&dL_dtransMat[global_id * 9 + 2],  dL_dTu.z);
++				disk_warp.add(&dL_dtransMat[global_id * 9 + 3],  dL_dTv.x);
++				disk_warp.add(&dL_dtransMat[global_id * 9 + 4],  dL_dTv.y);
++				disk_warp.add(&dL_dtransMat[global_id * 9 + 5],  dL_dTv.z);
++				disk_warp.add(&dL_dtransMat[global_id * 9 + 6],  dL_dTw.x);
++				disk_warp.add(&dL_dtransMat[global_id * 9 + 7],  dL_dTw.y);
++				disk_warp.add(&dL_dtransMat[global_id * 9 + 8],  dL_dTw.z);
+ 			} else {
+ 				// // Update gradients w.r.t. center of Gaussian 2D mean position
+ 				const float dG_ddelx = -G * FilterInvSquare * d.x;
+ 				const float dG_ddely = -G * FilterInvSquare * d.y;
+-				addSurfelGradient(&dL_dmean2D[global_id].x, dL_dG * dG_ddelx); // not scaled
+-				addSurfelGradient(&dL_dmean2D[global_id].y, dL_dG * dG_ddely); // not scaled
++				const GradientWarp<MIN_LANES> screen_warp(global_id);
++				screen_warp.add(&dL_dmean2D[global_id].x, dL_dG * dG_ddelx); // not scaled
++				screen_warp.add(&dL_dmean2D[global_id].y, dL_dG * dG_ddely); // not scaled
+ 				if constexpr (AUX) {
+ 				// Propagate the gradients of depth
+-				addSurfelGradient(&dL_dtransMat[global_id * 9 + 6],  s.x * dL_dz);
+-				addSurfelGradient(&dL_dtransMat[global_id * 9 + 7],  s.y * dL_dz);
+-				addSurfelGradient(&dL_dtransMat[global_id * 9 + 8],  dL_dz);
++				screen_warp.add(&dL_dtransMat[global_id * 9 + 6],  s.x * dL_dz);
++				screen_warp.add(&dL_dtransMat[global_id * 9 + 7],  s.y * dL_dz);
++				screen_warp.add(&dL_dtransMat[global_id * 9 + 8],  dL_dz);
+ 				}
+ 			}
+ 
+ 			// Update gradients w.r.t. opacity of the Gaussian
+-			addSurfelGradient(&(dL_dopacity[global_id]), G * dL_dalpha);
++			const GradientWarp<MIN_LANES> opacity_warp(global_id);
++			opacity_warp.add(&(dL_dopacity[global_id]), G * dL_dalpha);
+ 		}
+ 	}
+ }
+@@ -751,10 +813,11 @@
+ 	float* dL_dopacity,
+ 	float* dL_dcolors)
+ {
+-	const auto launch = [&](auto early_flag) {
++	const auto launch = [&](auto early_flag, auto minimum) {
+ 		constexpr bool EARLY = decltype(early_flag)::value;
++		constexpr unsigned MIN_LANES = decltype(minimum)::value;
+ 		if (RENDER_AXUTILITY && dL_depths != nullptr) {
+-		renderCUDA<NUM_CHANNELS, true, EARLY> << <grid, block >> >(
++		renderCUDA<NUM_CHANNELS, true, EARLY, false, MIN_LANES> << <grid, block >> >(
+ 			ranges,
+ 			point_list,
+ 			W, H,
+@@ -776,7 +839,7 @@
+ 			dL_dcolors
+ 			);
+ 		} else {
+-		renderCUDA<NUM_CHANNELS, false, EARLY> << <grid, block >> >(
++		renderCUDA<NUM_CHANNELS, false, EARLY, false, MIN_LANES> << <grid, block >> >(
+ 			ranges,
+ 			point_list,
+ 			W, H,
+@@ -799,9 +862,21 @@
+ 			);
+ 		}
+ 	};
++	const char* partial = std::getenv("DTU_PARTIAL_GRAD");
++	const int threshold = partial ? std::atoi(partial) : 0;
++	const auto dispatch = [&](auto early_flag) {
++		if (threshold == 4)
++			launch(early_flag, std::integral_constant<unsigned, 4>{});
++		else if (threshold == 8)
++			launch(early_flag, std::integral_constant<unsigned, 8>{});
++		else if (threshold == 32)
++			launch(early_flag, std::integral_constant<unsigned, 32>{});
++		else
++			launch(early_flag, std::integral_constant<unsigned, 0>{});
++	};
+ 	const char* setting = std::getenv("DTU_ALPHA_BACKWARD");
+ 	if (setting && setting[0] == '1')
+-		launch(std::true_type{});
++		dispatch(std::true_type{});
+ 	else
+-		launch(std::false_type{});
++		dispatch(std::false_type{});
+ }

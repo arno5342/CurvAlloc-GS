@@ -1,0 +1,306 @@
+--- a/cuda_rasterizer/forward.cu
++++ b/cuda_rasterizer/forward.cu
+@@ -10,6 +10,10 @@
+  */
+ 
+ #include "forward.h"
++#include "early_alpha.cuh"
++#include <cstdlib>
++#include <type_traits>
++#include <cstdio>
+ #include "auxiliary.h"
+ #include <cooperative_groups.h>
+ #include <cooperative_groups/reduce.h>
+@@ -253,7 +257,9 @@
+ // Main rasterization method. Collaboratively works on one tile per
+ // block, each thread treats one pixel. Alternates between fetching 
+ // and rasterizing data.
+-template <uint32_t CHANNELS>
++__device__ unsigned long long earlyAlphaCounts[2];
++
++template <uint32_t CHANNELS, bool EARLY, bool COUNT = false>
+ __global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
+ renderCUDA(
+ 	const uint2* __restrict__ ranges,
+@@ -297,6 +303,9 @@
+ 	__shared__ float3 collected_Tu[BLOCK_SIZE];
+ 	__shared__ float3 collected_Tv[BLOCK_SIZE];
+ 	__shared__ float3 collected_Tw[BLOCK_SIZE];
++	__shared__ float alpha_limits[BLOCK_SIZE];
++	unsigned tested = 0;
++	unsigned rejected = 0;
+ 
+ 	// Initialize helper variables
+ 	float T = 1.0f;
+@@ -334,6 +343,8 @@
+ 			collected_id[block.thread_rank()] = coll_id;
+ 			collected_xy[block.thread_rank()] = points_xy_image[coll_id];
+ 			collected_normal_opacity[block.thread_rank()] = normal_opacity[coll_id];
++			if (EARLY)
++				alpha_limits[block.thread_rank()] = earlyAlphaLimit(normal_opacity[coll_id].w);
+ 			collected_Tu[block.thread_rank()] = {transMats[9 * coll_id+0], transMats[9 * coll_id+1], transMats[9 * coll_id+2]};
+ 			collected_Tv[block.thread_rank()] = {transMats[9 * coll_id+3], transMats[9 * coll_id+4], transMats[9 * coll_id+5]};
+ 			collected_Tw[block.thread_rank()] = {transMats[9 * coll_id+6], transMats[9 * coll_id+7], transMats[9 * coll_id+8]};
+@@ -357,12 +368,21 @@
+ 			// Cross product of two planes is a line, Eq. (9)
+ 			float3 p = cross(k, l);
+ 			if (p.z == 0.0) continue;
++			float2 d = {xy.x - pixf.x, xy.y - pixf.y};
++			float rho2d = FilterInvSquare * (d.x * d.x + d.y * d.y);
++			if (COUNT)
++				++tested;
++			if (EARLY && rejectEarlyAlpha(alpha_limits[j], rho2d, p))
++			{
++				if (COUNT)
++					++rejected;
++				continue;
++			}
+ 			// Perspective division to get the intersection (u,v), Eq. (10)
+ 			float2 s = {p.x / p.z, p.y / p.z};
+ 			float rho3d = (s.x * s.x + s.y * s.y); 
+ 			// Add low pass filter
+-			float2 d = {xy.x - pixf.x, xy.y - pixf.y};
+-			float rho2d = FilterInvSquare * (d.x * d.x + d.y * d.y); 
++ 
+ 			float rho = min(rho3d, rho2d);
+ 
+ 			// compute depth
+@@ -444,6 +464,17 @@
+ 		out_others[pix_id + DISTORTION_OFFSET * H * W] = distortion;
+ 		// out_others[pix_id + MEDIAN_WEIGHT_OFFSET * H * W] = median_weight;
+ #endif
++	}
++	if (COUNT)
++	{
++		auto warp = cg::tiled_partition<32>(block);
++		const unsigned all_tested = __reduce_add_sync(0xffffffffu, tested);
++		const unsigned all_rejected = __reduce_add_sync(0xffffffffu, rejected);
++		if (warp.thread_rank() == 0 && all_tested > 0)
++		{
++			atomicAdd(earlyAlphaCounts, static_cast<unsigned long long>(all_tested));
++			atomicAdd(earlyAlphaCounts + 1, static_cast<unsigned long long>(all_rejected));
++		}
+ 	}
+ }
+ 
+@@ -464,21 +495,39 @@
+ 	float* out_color,
+ 	float* out_others)
+ {
+-	renderCUDA<NUM_CHANNELS> << <grid, block >> > (
+-		ranges,
+-		point_list,
+-		W, H,
+-		focal_x, focal_y,
+-		means2D,
+-		colors,
+-		transMats,
+-		depths,
+-		normal_opacity,
+-		final_T,
+-		n_contrib,
+-		bg_color,
+-		out_color,
+-		out_others);
++	const auto launch = [&](auto early_flag, auto count_flag) {
++		constexpr bool EARLY = decltype(early_flag)::value;
++		constexpr bool COUNT = decltype(count_flag)::value;
++		renderCUDA<NUM_CHANNELS, EARLY, COUNT> << <grid, block >> > (
++			ranges,
++			point_list,
++			W, H,
++			focal_x, focal_y,
++			means2D,
++			colors,
++			transMats,
++			depths,
++			normal_opacity,
++			final_T,
++			n_contrib,
++			bg_color,
++			out_color,
++			out_others);
++	};
++	const char* diagnostic = std::getenv("DTU_ALPHA_FORWARD_COUNT");
++	const char* setting = std::getenv("DTU_ALPHA_FORWARD");
++	if (diagnostic && diagnostic[0] == '1')
++	{
++		unsigned long long counts[2] = {};
++		cudaMemcpyToSymbol(earlyAlphaCounts, counts, sizeof(counts));
++		launch(std::true_type{}, std::true_type{});
++		if (cudaMemcpyFromSymbol(counts, earlyAlphaCounts, sizeof(counts)) == cudaSuccess)
++			std::fprintf(stderr, "ALPHA_COUNTS %llu %llu\n", counts[0], counts[1]);
++	}
++	else if (setting && setting[0] == '1')
++		launch(std::true_type{}, std::false_type{});
++	else
++		launch(std::false_type{}, std::false_type{});
+ }
+ 
+ void FORWARD::preprocess(int P, int D, int M,
+--- a/cuda_rasterizer/backward.cu
++++ b/cuda_rasterizer/backward.cu
+@@ -10,6 +10,10 @@
+  */
+ 
+ #include "backward.h"
++#include "early_alpha.cuh"
++#include <cstdlib>
++#include <type_traits>
++#include <cstdio>
+ #include "auxiliary.h"
+ #include <cooperative_groups.h>
+ #include <cooperative_groups/reduce.h>
+@@ -159,7 +163,7 @@
+ 
+ 
+ // Backward version of the rendering procedure.
+-template <uint32_t C, bool AUX>
++template <uint32_t C, bool AUX, bool EARLY, bool COUNT = false>
+ __global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
+ renderCUDA(
+ 	const uint2* __restrict__ ranges,
+@@ -206,6 +210,9 @@
+ 	__shared__ float3 collected_Tu[BLOCK_SIZE];
+ 	__shared__ float3 collected_Tv[BLOCK_SIZE];
+ 	__shared__ float3 collected_Tw[BLOCK_SIZE];
++	__shared__ float alpha_limits[BLOCK_SIZE];
++	unsigned tested = 0;
++	unsigned rejected = 0;
+ 	// __shared__ float collected_depths[BLOCK_SIZE];
+ 
+ 	// In the forward, we stored the final value for T, the
+@@ -284,6 +291,8 @@
+ 			collected_id[block.thread_rank()] = coll_id;
+ 			collected_xy[block.thread_rank()] = points_xy_image[coll_id];
+ 			collected_normal_opacity[block.thread_rank()] = normal_opacity[coll_id];
++			if (EARLY)
++				alpha_limits[block.thread_rank()] = earlyAlphaLimit(normal_opacity[coll_id].w);
+ 			collected_Tu[block.thread_rank()] = {transMats[9 * coll_id+0], transMats[9 * coll_id+1], transMats[9 * coll_id+2]};
+ 			collected_Tv[block.thread_rank()] = {transMats[9 * coll_id+3], transMats[9 * coll_id+4], transMats[9 * coll_id+5]};
+ 			collected_Tw[block.thread_rank()] = {transMats[9 * coll_id+6], transMats[9 * coll_id+7], transMats[9 * coll_id+8]};
+@@ -312,10 +321,19 @@
+ 			float3 l = pix.y * Tw - Tv;
+ 			float3 p = cross(k, l);
+ 			if (p.z == 0.0) continue;
++			float2 d = {xy.x - pixf.x, xy.y - pixf.y};
++			float rho2d = FilterInvSquare * (d.x * d.x + d.y * d.y);
++			if (COUNT)
++				++tested;
++			if (EARLY && rejectEarlyAlpha(alpha_limits[j], rho2d, p))
++			{
++				if (COUNT)
++					++rejected;
++				continue;
++			}
+ 			float2 s = {p.x / p.z, p.y / p.z};
+ 			float rho3d = (s.x * s.x + s.y * s.y); 
+-			float2 d = {xy.x - pixf.x, xy.y - pixf.y};
+-			float rho2d = FilterInvSquare * (d.x * d.x + d.y * d.y); 
++ 
+ 			float rho = min(rho3d, rho2d);
+ 
+ 			// compute depth
+@@ -733,49 +751,57 @@
+ 	float* dL_dopacity,
+ 	float* dL_dcolors)
+ {
+-	if (RENDER_AXUTILITY && dL_depths != nullptr) {
+-	renderCUDA<NUM_CHANNELS, true> << <grid, block >> >(
+-		ranges,
+-		point_list,
+-		W, H,
+-		focal_x, focal_y,
+-		bg_color,
+-		means2D,
+-		normal_opacity,
+-		transMats,
+-		colors,
+-		depths,
+-		final_Ts,
+-		n_contrib,
+-		dL_dpixels,
+-		dL_depths,
+-		dL_dtransMat,
+-		dL_dmean2D,
+-		dL_dnormal3D,
+-		dL_dopacity,
+-		dL_dcolors
+-		);
+-	} else {
+-	renderCUDA<NUM_CHANNELS, false> << <grid, block >> >(
+-		ranges,
+-		point_list,
+-		W, H,
+-		focal_x, focal_y,
+-		bg_color,
+-		means2D,
+-		normal_opacity,
+-		transMats,
+-		colors,
+-		depths,
+-		final_Ts,
+-		n_contrib,
+-		dL_dpixels,
+-		dL_depths,
+-		dL_dtransMat,
+-		dL_dmean2D,
+-		dL_dnormal3D,
+-		dL_dopacity,
+-		dL_dcolors
+-		);
+-	}
++	const auto launch = [&](auto early_flag) {
++		constexpr bool EARLY = decltype(early_flag)::value;
++		if (RENDER_AXUTILITY && dL_depths != nullptr) {
++		renderCUDA<NUM_CHANNELS, true, EARLY> << <grid, block >> >(
++			ranges,
++			point_list,
++			W, H,
++			focal_x, focal_y,
++			bg_color,
++			means2D,
++			normal_opacity,
++			transMats,
++			colors,
++			depths,
++			final_Ts,
++			n_contrib,
++			dL_dpixels,
++			dL_depths,
++			dL_dtransMat,
++			dL_dmean2D,
++			dL_dnormal3D,
++			dL_dopacity,
++			dL_dcolors
++			);
++		} else {
++		renderCUDA<NUM_CHANNELS, false, EARLY> << <grid, block >> >(
++			ranges,
++			point_list,
++			W, H,
++			focal_x, focal_y,
++			bg_color,
++			means2D,
++			normal_opacity,
++			transMats,
++			colors,
++			depths,
++			final_Ts,
++			n_contrib,
++			dL_dpixels,
++			dL_depths,
++			dL_dtransMat,
++			dL_dmean2D,
++			dL_dnormal3D,
++			dL_dopacity,
++			dL_dcolors
++			);
++		}
++	};
++	const char* setting = std::getenv("DTU_ALPHA_BACKWARD");
++	if (setting && setting[0] == '1')
++		launch(std::true_type{});
++	else
++		launch(std::false_type{});
+ }

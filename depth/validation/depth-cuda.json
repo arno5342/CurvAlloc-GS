@@ -1,0 +1,18 @@
+{
+  "color_and_standard_aux_equal": true,
+  "convergence_value": 0.010000004433095455,
+  "depth_gradients": [
+    -0.20000004768371582,
+    0.2500000596046448
+  ],
+  "opacity_gradients": [
+    [
+      0.0
+    ],
+    [
+      0.0
+    ]
+  ],
+  "large_gap_rejected": true,
+  "behind_transmittance_gate_rejected": true
+}

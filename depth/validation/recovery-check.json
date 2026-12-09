@@ -1,0 +1,23 @@
+{
+  "injected_iteration": 2,
+  "events": [
+    {
+      "iteration": 2,
+      "camera": "0028",
+      "failed": [
+        "anchor",
+        "anchor_feat",
+        "loss",
+        "mlp_color",
+        "mlp_cov",
+        "mlp_opacity",
+        "offset",
+        "scaling",
+        "viewspace_points"
+      ],
+      "fallback_failed": [],
+      "action": "rgb_recomputed"
+    }
+  ],
+  "passed": true
+}

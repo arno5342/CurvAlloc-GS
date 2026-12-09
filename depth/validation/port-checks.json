@@ -1,0 +1,55 @@
+{
+  "cuda_build": "fresh compilation",
+  "torch": "2.10.0+cu128",
+  "cuda": "12.8",
+  "gpu": "RTX5090",
+  "short_runs": [
+    {
+      "scene": "scan110",
+      "mode": "distortion",
+      "steps": 20,
+      "distortion_start": 0,
+      "convergence_start": 0,
+      "completed": true,
+      "recovery_events": 0,
+      "checkpoint": true
+    },
+    {
+      "scene": "scan110",
+      "mode": "convergence",
+      "steps": 20,
+      "distortion_start": 0,
+      "convergence_start": 0,
+      "completed": true,
+      "recovery_events": 0,
+      "checkpoint": true
+    },
+    {
+      "scene": "scan110",
+      "mode": "combined",
+      "steps": 20,
+      "distortion_start": 0,
+      "convergence_start": 0,
+      "completed": true,
+      "recovery_events": 0,
+      "checkpoint": true
+    }
+  ],
+  "cuda_sources_byte_identical_to_long_runs": [
+    "rasterize_points.cu",
+    "ext.cpp",
+    "rasterize_points.h",
+    "third_party/stbi_image_write.h",
+    "cuda_rasterizer/backward.h",
+    "cuda_rasterizer/rasterizer_impl.cu",
+    "cuda_rasterizer/config.h",
+    "cuda_rasterizer/forward_profile.cuh",
+    "cuda_rasterizer/auxiliary.h",
+    "cuda_rasterizer/forward.cu",
+    "cuda_rasterizer/early_alpha.cuh",
+    "cuda_rasterizer/rasterizer_impl.h",
+    "cuda_rasterizer/rasterizer.h",
+    "cuda_rasterizer/forward.h",
+    "cuda_rasterizer/backward.cu"
+  ]
+}

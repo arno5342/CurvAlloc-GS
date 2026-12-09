@@ -35,3 +35,7 @@ export PATH="$CUDA_HOME/bin:$PATH"
 The main package links to the extension inside the project. The server build uses the GLM headers bundled with the parent Octree implementation. The upstream environment.yml is a legacy dependency list.
 
 Upstream: [2D Gaussian Splatting](https://github.com/hbb1/2d-gaussian-splatting) and [surfel rasterizer e0ed020](https://github.com/hbb1/diff-surfel-rasterization/tree/e0ed0207b3e0669960cfad70852200a4a5847f61). See the project and submodule licenses.
+
+## 射线深度正则化
+
+标准深度失真、相邻交点深度收敛及两项组合的独立入口、CUDA实现、构建步骤、历史结果与限制见 [depth/README.md](depth/README.md)。几何方法与训练加速分别记录。

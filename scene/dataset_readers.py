@@ -378,6 +378,7 @@ def readCityInfo(path, random_background, white_background, eval, ds, extension=
     if ds > 1:
         json_path = glob.glob(os.path.join(path, f"*_{ds}.json"))[0].split('/')[-1]
     else:
+        print(path)
         json_path = glob.glob(os.path.join(path, f"*.json"))[0].split('/')[-1]
     print("Reading Training Transforms from {}".format(json_path))
     

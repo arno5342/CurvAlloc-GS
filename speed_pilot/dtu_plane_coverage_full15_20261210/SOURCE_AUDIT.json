@@ -1,0 +1,50 @@
+{
+  "archived_method_files": {
+    "speed_pilot/dtu_plane_coverage_full15_20261210/train.py": {
+      "expected": "4482b95a640493072d4def1638e84dfee51ab0cb33e462c0b8420c61e48a087e",
+      "actual": "4482b95a640493072d4def1638e84dfee51ab0cb33e462c0b8420c61e48a087e",
+      "match": true
+    },
+    "speed_pilot/dtu_plane_coverage_full15_20261210/source/photo_refine.py": {
+      "expected": "b0b7420a527c94ab60a9c4b695e32b1bef70d5f8b20b0598169f375c5c220c59",
+      "actual": "b0b7420a527c94ab60a9c4b695e32b1bef70d5f8b20b0598169f375c5c220c59",
+      "match": true
+    },
+    "speed_pilot/dtu_plane_coverage_full15_20261210/source/plane_base.py": {
+      "expected": "5923a1c89964d51525a049af87c1e31102fee5e5f8e0c739a8985da20e52dc07",
+      "actual": "5923a1c89964d51525a049af87c1e31102fee5e5f8e0c739a8985da20e52dc07",
+      "match": true
+    },
+    "speed_pilot/dtu_plane_coverage_full15_20261210/source/plane_coverage_loss.py": {
+      "expected": "313214123ed513cca2e5d5702f4254be760eca3152b77248ff92859f3665c366",
+      "actual": "313214123ed513cca2e5d5702f4254be760eca3152b77248ff92859f3665c366",
+      "match": true
+    },
+    "speed_pilot/dtu_plane_coverage_full15_20261210/source/parent_variant.py": {
+      "expected": "651a8dbcdb56b234ae86467becb65fcb2f7e35685849263d461b8228e8d95900",
+      "actual": "651a8dbcdb56b234ae86467becb65fcb2f7e35685849263d461b8228e8d95900",
+      "match": true
+    },
+    "speed_pilot/dtu_plane_coverage_full15_20261210/source/plane_pca.py": {
+      "expected": "2d3e293d364ed42662348870e73543e78e637a078fd1de8976a28ea32d745df4",
+      "actual": "2d3e293d364ed42662348870e73543e78e637a078fd1de8976a28ea32d745df4",
+      "match": true
+    },
+    "speed_pilot/dtu_plane_coverage_full15_20261210/source/coverage.py": {
+      "expected": "313214123ed513cca2e5d5702f4254be760eca3152b77248ff92859f3665c366",
+      "actual": "313214123ed513cca2e5d5702f4254be760eca3152b77248ff92859f3665c366",
+      "match": true
+    },
+    "speed_pilot/dtu_plane_coverage_full15_20261210/source/variants.py": {
+      "expected": "bdeedf7d1d3c9d626afc1a49a3479f820f0309d718c11bbadab93918d8ef418d",
+      "actual": "bdeedf7d1d3c9d626afc1a49a3479f820f0309d718c11bbadab93918d8ef418d",
+      "match": true
+    }
+  },
+  "adaptations": [
+    "Portable build/train/eval shell scripts",
+    "SSIM adapter uses the existing pinned speedup build",
+    "DTU scorer default path replaced by data/DTU; explicit roots required by eval.sh"
+  ],
+  "no_retraining_for_publication": true
+}

@@ -128,7 +128,7 @@ def evaluate(scan, path, args, out):
             raise FileNotFoundError(src)
     mesh = cull_mesh(path, args.data_root / f"scan{scan}")
     pred = thin(sample_surface(mesh, 0.2), args.seed)
-    mat = loadmat(obs_file)
+    mat = loadmat(str(obs_file))
     box, obs = mat["BB"].astype(np.float32), mat["ObsMask"]
     in_box = np.flatnonzero(np.all((pred >= box[0]-60) & (pred < box[1]+120), axis=1))
     grid = np.rint((pred[in_box] - box[0])/mat["Res"]).astype(int)
@@ -136,7 +136,7 @@ def evaluate(scan, path, args, out):
     observed = in_box[valid][obs[tuple(grid[valid].T)].astype(bool)]
     ref_cloud = o3d.io.read_point_cloud(str(gt_file))
     ref = np.asarray(ref_cloud.points)
-    plane = loadmat(plane_file)["P"].reshape(4)
+    plane = loadmat(str(plane_file))["P"].reshape(4)
     above = np.flatnonzero(ref @ plane[:3] + plane[3] > 0)
     acc, d2s = distances(ref, pred[observed])
     comp, s2d = distances(pred[in_box], ref[above])
@@ -167,7 +167,7 @@ def mesh_path(args, scan):
         return args.mesh
     scene = args.model_root / f"scan{scan}"
     suffix = Path("mesh") / f"iteration_{args.iterations}" / "fuse_post.ply"
-    if args.octree_gs and args.logdir == "baseline":
+    if args.logdir == "baseline":
         runs = sorted((scene / "baseline").glob("????-??-??_??:??:??"), reverse=True)
         for run in runs:
             mesh = run / suffix
@@ -178,13 +178,12 @@ def mesh_path(args, scan):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="2DGS-style DTU mesh evaluation in millimetres")
+    parser = argparse.ArgumentParser(description="Evaluate Octree-GS DTU meshes in millimetres using the 2DGS protocol")
     parser.add_argument("-d", "--scan", action="append", type=scan_id, help="Repeat to select scans (default: all 15)")
-    parser.add_argument("--octree-gs", action="store_true",
-                        help="Evaluate Octree-GS, using each scan's latest baseline run with an exported mesh")
-    parser.add_argument("-l", "--logdir", help="Experiment, or baseline/<timestamp> to select an Octree-GS run")
+    parser.add_argument("-l", "--logdir", default="baseline",
+                        help="Default: latest baseline run with an exported mesh per scan. Use baseline/<timestamp> to pin a run.")
     parser.add_argument("--iterations", "--iteration", type=int, default=40000)
-    parser.add_argument("--model-root", type=Path, help="Root containing scan directories")
+    parser.add_argument("--model-root", type=Path, default=Path("outputs/DTU"), help="Root containing scan directories (default: outputs/DTU)")
     parser.add_argument("--data-root", type=Path, default=Path("/mnt/nvme1n1/zhutianchi/AD/dataset/DTU"))
     parser.add_argument("--gt", type=Path, help="Root containing Points/stl and ObsMask (default: data root)")
     parser.add_argument("--mesh", type=Path, help="Explicit normalized mesh for a single selected scan")
@@ -196,10 +195,7 @@ def main():
     if args.mesh and len(scans) != 1:
         parser.error("--mesh requires one -d scan")
     args.gt = args.gt or args.data_root
-    args.logdir = args.logdir or ("baseline" if args.octree_gs else "plane_orientation")
-    args.model_root = args.model_root or Path("../Octree-GS/outputs/DTU" if args.octree_gs else "outputs/surfel/DTU")
-    result_root = Path("mesh_eval/octree_gs" if args.octree_gs else "mesh_eval")
-    out = args.output or result_root / args.logdir / f"iteration_{args.iterations}"
+    out = args.output or Path("mesh_eval") / args.logdir / f"iteration_{args.iterations}"
     out.mkdir(parents=True, exist_ok=True)
     rows = []
     failed = []

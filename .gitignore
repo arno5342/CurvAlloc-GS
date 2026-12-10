@@ -18,3 +18,16 @@ wandb
 *.log
 *.before_*
 *.bak
+
+# Plane experiment runtime artifacts
+outputs/
+artifacts/
+variants/
+*.pt
+*.pth
+*.pyd
+*.so
+*.pyc
+__pycache__/
+*.egg-info/
+build/

@@ -1,0 +1,30 @@
+[
+  {
+    "test": "smoke_initial",
+    "from_scratch": true,
+    "first": 0,
+    "final": 20,
+    "samples": 20,
+    "plane_steps": 0,
+    "plane_first": null,
+    "training_loop_wall_including_checkpoints_seconds": 0.5209591332823038,
+    "training_loop_excluding_checkpoint_seconds": 0.24528382532298565,
+    "checkpoint_seconds": 0.27567530795931816,
+    "anchors": 24766,
+    "peak_bytes": 1832460288
+  },
+  {
+    "test": "smoke_late",
+    "from_scratch": false,
+    "first": 25000,
+    "final": 25050,
+    "samples": 50,
+    "plane_steps": 10,
+    "plane_first": 25005,
+    "training_loop_wall_including_checkpoints_seconds": 2.2434783671051264,
+    "training_loop_excluding_checkpoint_seconds": 1.9645785689353943,
+    "checkpoint_seconds": 0.2788997981697321,
+    "anchors": 31153,
+    "peak_bytes": 3079584768
+  }
+]

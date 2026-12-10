@@ -1,0 +1,18 @@
+{
+  "scenes": 15,
+  "unique_scenes": 15,
+  "all_from_scratch": true,
+  "iterations": 40000,
+  "geometry_steps_per_run": 3000,
+  "all_final_state_files_present": true,
+  "all_raw_mesh_scored": true,
+  "mean_15": {
+    "mean_d2s": 1.8912932715037358,
+    "mean_s2d": 0.9378171215790675,
+    "overall": 1.4145551965414023,
+    "training_loop_wall_including_checkpoints_seconds": 1142.094629651929,
+    "training_loop_excluding_checkpoint_seconds": 1141.1759251053134,
+    "anchors": 46818.333333333336,
+    "peak_bytes": 3653397572.266667
+  }
+}

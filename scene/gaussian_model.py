@@ -553,7 +553,7 @@ class GaussianModel:
         scale_names = [p.name for p in plydata.elements[0].properties if p.name.startswith("scale_")]
         scale_names = sorted(scale_names, key = lambda x: int(x.split('_')[-1]))
         if len(scale_names) != 5:
-            raise ValueError("Expected a plainoctree2dgs checkpoint with three offset scales and two disk radii")
+            raise ValueError("Expected a octree2dgs checkpoint with three offset scales and two disk radii")
         scales = np.zeros((anchor.shape[0], len(scale_names)))
         for idx, attr_name in enumerate(scale_names):
             scales[:, idx] = np.asarray(plydata.elements[0][attr_name]).astype(np.float32)

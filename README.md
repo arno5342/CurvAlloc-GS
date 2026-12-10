@@ -1,3 +1,11 @@
+# Octree2DGS 面片改进实验
+
+本分支包含可信图像纠错与有限面片双向覆盖约束的完整源码、运行脚本及 DTU 15 场景结果。
+
+**[方法说明、训练命令与评估表](speed_pilot/dtu_plane_coverage_full15_20261210/README.md)**
+
+---
+
 # plainoctree2dgs
 
 Octree anchors generate oriented 2D Gaussian disks. Each anchor stores three offset scales and two base tangent scales. Each generated primitive has two radii and a quaternion. The training size penalty uses the product of the tangent radii. The plane orientation loss aligns the quaternion's local Z axis to the world-space PCA normal. Initialize new runs from the scene point cloud. Previous ellipsoid checkpoints use a different scale and MLP layout.

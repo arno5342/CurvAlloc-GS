@@ -1,0 +1,136 @@
+{
+  "created_utc": "2026-12-10T01:31:10.365587+00:00",
+  "jobs": [
+    {
+      "scene": 110,
+      "gpu": 0,
+      "name": "scan110_coverage_photo_strong_s0"
+    },
+    {
+      "scene": 24,
+      "gpu": 0,
+      "name": "scan24_coverage_photo_strong_s0"
+    },
+    {
+      "scene": 65,
+      "gpu": 0,
+      "name": "scan65_coverage_photo_strong_s0"
+    },
+    {
+      "scene": 106,
+      "gpu": 1,
+      "name": "scan106_coverage_photo_strong_s0"
+    },
+    {
+      "scene": 40,
+      "gpu": 1,
+      "name": "scan40_coverage_photo_strong_s0"
+    },
+    {
+      "scene": 69,
+      "gpu": 1,
+      "name": "scan69_coverage_photo_strong_s0"
+    },
+    {
+      "scene": 37,
+      "gpu": 2,
+      "name": "scan37_coverage_photo_strong_s0"
+    },
+    {
+      "scene": 83,
+      "gpu": 2,
+      "name": "scan83_coverage_photo_strong_s0"
+    },
+    {
+      "scene": 105,
+      "gpu": 2,
+      "name": "scan105_coverage_photo_strong_s0"
+    },
+    {
+      "scene": 63,
+      "gpu": 4,
+      "name": "scan63_coverage_photo_strong_s0"
+    },
+    {
+      "scene": 97,
+      "gpu": 4,
+      "name": "scan97_coverage_photo_strong_s0"
+    },
+    {
+      "scene": 118,
+      "gpu": 4,
+      "name": "scan118_coverage_photo_strong_s0"
+    },
+    {
+      "scene": 55,
+      "gpu": 5,
+      "name": "scan55_coverage_photo_strong_s0"
+    },
+    {
+      "scene": 114,
+      "gpu": 5,
+      "name": "scan114_coverage_photo_strong_s0"
+    },
+    {
+      "scene": 122,
+      "gpu": 5,
+      "name": "scan122_coverage_photo_strong_s0"
+    }
+  ],
+  "method": "coverage_photo_strong",
+  "from_scratch": true,
+  "iterations": 40000,
+  "seed": 0,
+  "plane_start": 25001,
+  "plane_first_active": 25005,
+  "plane_interval": 5,
+  "plane_distance_weight": 0.01,
+  "plane_normal_weight": 0.001,
+  "coverage_weight": 0.01,
+  "refresh": 200,
+  "cache_views": 4,
+  "plane_window": 15,
+  "plane_stride": 16,
+  "plane_max_patches": 512,
+  "ncc_scales": [
+    0.95,
+    1.05,
+    17
+  ],
+  "ncc_neighbors": 3,
+  "mesh": {
+    "depth_ratio": 1,
+    "voxel_size": 0.004,
+    "sdf_trunc": 0.016,
+    "depth_trunc": 3
+  },
+  "evaluation": "raw mesh mean_d2s/mean_s2d/overall only; same official DTU crop",
+  "checkpoints": [
+    10000,
+    20000,
+    25000,
+    40000
+  ],
+  "full_images": true,
+  "geometry_update_frequency": "every step; regularizer every five steps after 25k",
+  "no_depth_distortion": true,
+  "no_ROI": true,
+  "no_resolution_schedule": true,
+  "existing_six_accelerations": true,
+  "main_source_unchanged": true,
+  "source_hashes": {
+    "speed_pilot/dtu_plane_coverage_full15_20261210/eval.sh": "8cae787524a3c25998dbeed357c1f8da6a8b31710cab223bf4e6f7d64ecb3f24",
+    "speed_pilot/dtu_plane_coverage_full15_20261210/run.sh": "ab3f08e2ae95de748a14df530c263c02b4dd31b197f7885395b598d44e82a831",
+    "speed_pilot/dtu_plane_coverage_full15_20261210/status.py": "94813432cdfd5b14e884afb76f2ecaa4bc6de085b2915814b9ad4602dcfe85cf",
+    "speed_pilot/dtu_plane_coverage_full15_20261210/train.py": "4482b95a640493072d4def1638e84dfee51ab0cb33e462c0b8420c61e48a087e",
+    "speed_pilot/dtu_plane_coverage_full15_20261210/lane.sh": "03d1d4de44aec7ffd9562cfe4eb7743151f0eef89574cfd7df2efa12a0c6dbe3",
+    "speed_pilot/dtu_plane_coverage_full15_20261210/source/photo_refine.py": "b0b7420a527c94ab60a9c4b695e32b1bef70d5f8b20b0598169f375c5c220c59",
+    "speed_pilot/dtu_plane_coverage_full15_20261210/source/plane_base.py": "5923a1c89964d51525a049af87c1e31102fee5e5f8e0c739a8985da20e52dc07",
+    "speed_pilot/dtu_plane_coverage_full15_20261210/source/plane_coverage_loss.py": "313214123ed513cca2e5d5702f4254be760eca3152b77248ff92859f3665c366",
+    "speed_pilot/dtu_plane_coverage_full15_20261210/source/parent_variant.py": "651a8dbcdb56b234ae86467becb65fcb2f7e35685849263d461b8228e8d95900",
+    "speed_pilot/dtu_plane_coverage_full15_20261210/source/plane_pca.py": "2d3e293d364ed42662348870e73543e78e637a078fd1de8976a28ea32d745df4",
+    "speed_pilot/dtu_plane_coverage_full15_20261210/source/coverage.py": "313214123ed513cca2e5d5702f4254be760eca3152b77248ff92859f3665c366",
+    "speed_pilot/dtu_plane_coverage_full15_20261210/source/variants.py": "bdeedf7d1d3c9d626afc1a49a3479f820f0309d718c11bbadab93918d8ef418d"
+  },
+  "native_terminal_image_evaluation": true
+}

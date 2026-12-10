@@ -1,0 +1,10 @@
+{
+  "method_hashes": "8 archived files match",
+  "training_source_replacement_assertions": "passed",
+  "assembled_training_python": "compiles",
+  "shell_syntax": "four launchers passed bash -n",
+  "scene_rows": 15,
+  "means": "verified",
+  "CUDA_execution_on_local_machine": false,
+  "publication_validation_does_not_retrain": true
+}

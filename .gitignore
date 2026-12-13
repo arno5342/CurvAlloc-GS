@@ -31,3 +31,6 @@ variants/
 __pycache__/
 *.egg-info/
 build/
+
+/paired.csv
+/speed_pilot/patch_rl/results/paired.csv

@@ -2,22 +2,7 @@
 
 本分支提供基于 Octree 锚点与二维高斯圆盘的多视角表面重建实现。训练以有限面片作为局部几何参考，结合跨视角图像匹配、移动最小二乘估计（MLS）与二阶法线参考，约束圆盘的位置、朝向及局部覆盖。最后 5,000 步采用覆盖梯度限制与覆盖权重衰减（R+L）。
 
-[训练入口](speed_pilot/patch_rl/train.py) · [几何调度](speed_pilot/patch_rl/schedule.py) · [逐场景结果](speed_pilot/patch_rl/results/paired.csv) · [早期面片实验](speed_pilot/dtu_plane_coverage_full15_20261210/README.md) · [基础模型](README_baseline.md)
-
-## DTU 表面重建结果
-
-每轮均包含 15 个场景。各场景从稀疏点云初始化，独立训练至第 40,000 步。表中距离单位为毫米，数值越低表示误差越小。
-
-| 统计范围 | mean_d2s ↓ | mean_s2d ↓ | overall ↓ |
-| --- | ---: | ---: | ---: |
-| 第一轮 | 1.065775 | 0.948147 | 1.006961 |
-| 第二轮 | 1.078949 | 0.947186 | 1.013067 |
-| 两轮等权平均 | **1.072362** | **0.947667** | **1.010014** |
-| 逐场景取优，仅供分析 | 1.037056 | 0.925764 | 0.981410 |
-
-`mean_d2s` 衡量重建表面至参考点云的平均距离，`mean_s2d` 衡量参考点云至重建表面的平均距离。`overall` 为两者的算术平均值。各场景等权，汇总使用未舍入的原始分数。
-
-逐场景取优依据 DTU 真值评分，在两轮中选择 `overall` 较低的一轮，并保留该轮的全部三项指标。这一统计量受选择偏差影响，仅用于分析重复训练的结果差异。两轮平均值用于描述本配置的总体表现。
+[训练入口](speed_pilot/patch_rl/train.py) · [几何调度](speed_pilot/patch_rl/schedule.py) · [早期面片实验](speed_pilot/dtu_plane_coverage_full15_20261210/README.md) · [基础模型](README_baseline.md)
 
 ## 方法
 
@@ -82,7 +67,7 @@ python speed_pilot/patch_rl/summarize.py "$DTU_OUTPUT_ROOT" > paired.csv
 
 使用第 40,000 步模型渲染中位深度并进行 TSDF 融合。体素尺寸为 0.004，符号距离截断值为 0.016，深度截断值为 3，均沿用重建坐标系。评分采用原始网格 `fuse.ply`，最大连通块网格 `fuse_post.ply` 不参与表中统计。采样种子固定为 0。
 
-[评分程序](utils/dtu_mesh_eval_extended.py)输出每个场景的 `results.json`。无需训练即可运行 `python speed_pilot/patch_rl/summarize.py`，核验归档表的场景集合、双向距离、取优轮次及均值。
+[评分程序](utils/dtu_mesh_eval_extended.py)输出每个场景的 `results.json`。双向距离 `mean_d2s` 与 `mean_s2d` 的算术平均值为 `overall`，单位为毫米。汇总脚本从本地输出目录读取两轮结果，各场景等权。逐场景取优使用参考真值，仅用于分析重复训练的差异。
 
 ## 相关实现与许可
 

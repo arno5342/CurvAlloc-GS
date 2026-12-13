@@ -1,4 +1,4 @@
-"""Validate archived DTU scores or summarize two complete output directories."""
+"""Summarize two complete local DTU runs."""
 
 import csv
 import json
@@ -53,26 +53,10 @@ def read(root, scan, run):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 1:
-        with (Path(__file__).parent / "results/paired.csv").open(newline="") as file:
-            saved = list(csv.reader(file))
-        data = table(
-            [
-                pair(int(r[0]), list(map(float, r[1:4])), list(map(float, r[4:7])))
-                for r in saved[1:-1]
-            ]
-        )
-        for expected, actual in zip(data, saved):
-            if len(actual) != len(expected) or any(
-                str(x) != y
-                if isinstance(x, str)
-                else not math.isclose(float(x), float(y), rel_tol=0, abs_tol=1e-12)
-                for x, y in zip(expected, actual)
-            ):
-                raise ValueError(f"Inconsistent row {actual}")
-    else:
-        root = Path(sys.argv[1])
-        data = table(
-            [pair(scan, read(root, scan, 1), read(root, scan, 2)) for scan in SCANS]
-        )
+    if len(sys.argv) != 2:
+        raise SystemExit("Usage: python summarize.py DTU_OUTPUT_ROOT")
+    root = Path(sys.argv[1])
+    data = table(
+        [pair(scan, read(root, scan, 1), read(root, scan, 2)) for scan in SCANS]
+    )
     csv.writer(sys.stdout, lineterminator="\n").writerows(data)

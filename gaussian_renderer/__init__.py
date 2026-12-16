@@ -215,7 +215,8 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         depth = torch.where(valid, accumulated / alpha.clamp_min(1e-6), 0.)
         depth_outputs = dict(depth=depth, median_depth=torch.nan_to_num(aux[5:6], nan=0., posinf=0., neginf=0.),
                              accumulated_depth=accumulated,
-                             alpha=alpha, depth_mask=valid)
+                             alpha=alpha, depth_mask=valid,
+                             view_normal=aux[2:5], rend_dist=aux[6:7])
 
     # Those Gaussians that were frustum culled or had a radius of 0 were not visible.
     if is_training:

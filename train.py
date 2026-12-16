@@ -3,7 +3,7 @@
 # GRAPHDECO research group, https://team.inria.fr/graphdeco
 # All rights reserved.
 #
-# This software is free for non-commercial, research and evaluation use 
+# This software is free for non-commercial, research and evaluation use
 # under the terms of the LICENSE.md file.
 #
 # For inquiries contact  george.drettakis@inria.fr
@@ -13,218 +13,243 @@ import os
 import numpy as np
 
 import subprocess
-# Honor launcher GPU selection before LPIPS initializes CUDA.
-if 'CUDA_VISIBLE_DEVICES' not in os.environ:
-    cmd = 'nvidia-smi -q -d Memory |grep -A4 GPU|grep Used'
-    result = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE).stdout.decode().split('\n')
-    os.environ['CUDA_VISIBLE_DEVICES']=str(np.argmin([int(x.split()[2]) for x in result[:-1]]))
+from argparse import ArgumentParser, Namespace
 
-os.system('echo $CUDA_VISIBLE_DEVICES')
+# Select the CUDA device and backward mode before importing the renderer.
+import sys
+from pathlib import Path
 
+for key, value in {
+    "DTU_SYNC_MODE": "indices", "DTU_ALPHA_FORWARD": "1", "DTU_ALPHA_BACKWARD": "1",
+    "DTU_PARTIAL_GRAD": "4", "DTU_RADIUS_OPACITY_BACKWARD": "0",
+    "DTU_COLOR_ONLY_BACKWARD": "0", "DTU_FORWARD_PROFILE_EVERY": "0",
+    "DTU_SYNC_TRACE": "0", "DTU_FINITE_DIAG": "1", "DTU_USE_WARP_GRAD": "1",
+    "DTU_RGB_BACKWARD": "1",
+}.items():
+    os.environ[key] = value
+for key in ("DTU_CONVERGENCE_THRESHOLD", "DTU_ACTIVE_TILE_RECT", "HISTORY_CHECKPOINT"):
+    os.environ.pop(key, None)
+
+gpu_parser = ArgumentParser(add_help=False, allow_abbrev=False)
+gpu_parser.add_argument("--gpu", default="-1")
+gpu_parser.add_argument("-s", "--source_path", default="")
+gpu_parser.add_argument("--run", choices=["1", "2"], default="1")
+early = gpu_parser.parse_known_args()[0]
+requested_gpu = early.gpu
+os.environ["RL_SCAN"] = Path(early.source_path).name.removeprefix("scan")
+os.environ["RL_RUN"] = early.run
+if requested_gpu != "-1":
+    os.environ["CUDA_VISIBLE_DEVICES"] = requested_gpu
+elif "CUDA_VISIBLE_DEVICES" not in os.environ and not {"-h", "--help"}.intersection(sys.argv):
+    memory = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+        text=True,
+    )
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(
+        np.argmin([int(x) for x in memory.splitlines()])
+    )
 
 import torch
-import torchvision
 import json
-import wandb
 import time
-from os import makedirs
-import shutil
-from pathlib import Path
-from PIL import Image
-import torchvision.transforms.functional as tf
-import lpips
 from random import randint
-from utils.loss_utils import l1_loss, ssim
-from utils.plane_constraint import PlaneConstraint
-from gaussian_renderer import prefilter_voxel, render, network_gui
-import sys
+from utils.loss_utils import l1_loss
+
+from training_renderer import prefilter_voxel, render
+from geometry.schedule import Pilot
+from utils.fused_training_ssim import training_ssim
+
 from scene import Scene, GaussianModel
 from utils.general_utils import safe_state
 import uuid
 from tqdm import tqdm
 from utils.image_utils import psnr
-from argparse import ArgumentParser, Namespace
+from utils.surfel_regularization import (
+    geometry_active, geometry_losses, log_geometry, validate_geometry,
+)
 from arguments import ModelParams, PipelineParams, OptimizationParams
 
 # torch.set_num_threads(32)
-lpips_fn = lpips.LPIPS(net='vgg').to('cuda')
 
 try:
     from torch.utils.tensorboard import SummaryWriter
+
     TENSORBOARD_FOUND = True
     print("found tf board")
 except ImportError:
     TENSORBOARD_FOUND = False
     print("not found tf board")
 
-def saveRuntimeCode(dst: str) -> None:
-    additionalIgnorePatterns = ['.git', '.gitignore']
-    ignorePatterns = set()
-    ROOT = '.'
-    with open(os.path.join(ROOT, '.gitignore')) as gitIgnoreFile:
-        for line in gitIgnoreFile:
-            if not line.startswith('#'):
-                if line.endswith('\n'):
-                    line = line[:-1]
-                if line.endswith('/'):
-                    line = line[:-1]
-                ignorePatterns.add(line)
-    ignorePatterns = list(ignorePatterns)
-    for additionalPattern in additionalIgnorePatterns:
-        ignorePatterns.append(additionalPattern)
 
-    log_dir = Path(__file__).resolve().parent
-
-    shutil.copytree(log_dir, dst, ignore=shutil.ignore_patterns(*ignorePatterns))
-    
-    print('Backup Finished!')
-
-
-@torch.no_grad()
-def invalid_training_gradients(loss, optimizer, screen_grad=None):
-    names = ["loss"]
-    checks = [torch.isfinite(loss.detach())]
-    for group in optimizer.param_groups:
-        for param in group["params"]:
-            if param.grad is not None:
-                names.append(group["name"])
-                checks.append(torch.isfinite(param.grad).all())
-    if screen_grad is not None:
-        names.append("viewspace_points")
-        checks.append(torch.isfinite(screen_grad).all())
-    flags = torch.stack(checks)
-    if flags.all().item():
-        return []
-    return sorted({name for name, valid in zip(names, flags.tolist()) if not valid})
-
-
-def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from, wandb=None, logger=None, ply_path=None):
-    train_ssim = ssim
-    if os.environ.get("OCTREE2DGS_FUSED_SSIM") == "1":
-        from speedup.loss import training_ssim
-        train_ssim = training_ssim
-
-    plane_constraint = PlaneConstraint(opt)
+def training(
+    dataset,
+    opt,
+    pipe,
+    dataset_name,
+    testing_iterations,
+    saving_iterations,
+    checkpoint_iterations,
+    checkpoint,
+    debug_from,
+    wandb=None,
+    logger=None,
+    ply_path=None,
+):
     first_iter = 0
+    windows = {500, 2000, 10000, 20000, 25000, 30000, 39000}
+    timings = []
+    elapsed_beg = None
+    last_report = 0
+
+    def mark(events, name):
+        if events is not None:
+            event = torch.cuda.Event(enable_timing=True)
+            event.record()
+            events.append((name, event))
+
     tb_writer = prepare_output_and_logger(dataset)
     gaussians = GaussianModel(
-        dataset.feat_dim, dataset.n_offsets, dataset.fork, dataset.use_feat_bank, dataset.appearance_dim, 
-        dataset.add_opacity_dist, dataset.add_cov_dist, dataset.add_color_dist, dataset.add_level, 
-        dataset.visible_threshold, dataset.dist2level, dataset.base_layer, dataset.progressive, dataset.extend
+        dataset.feat_dim,
+        dataset.n_offsets,
+        dataset.fork,
+        dataset.use_feat_bank,
+        dataset.appearance_dim,
+        dataset.add_opacity_dist,
+        dataset.add_cov_dist,
+        dataset.add_color_dist,
+        dataset.add_level,
+        dataset.visible_threshold,
+        dataset.dist2level,
+        dataset.base_layer,
+        dataset.progressive,
+        dataset.extend,
     )
-    scene = Scene(dataset, gaussians, ply_path=ply_path, shuffle=False, logger=logger, resolution_scales=dataset.resolution_scales)
+    scene = Scene(
+        dataset,
+        gaussians,
+        ply_path=ply_path,
+        shuffle=False,
+        logger=logger,
+        resolution_scales=dataset.resolution_scales,
+    )
+    logger.info("2DGS lambda_dist=%g lambda_normal=%g depth_ratio=%g",
+                opt.lambda_dist, opt.lambda_normal, opt.depth_ratio)
     gaussians.training_setup(opt)
     gaussians.set_coarse_interval(opt.coarse_iter, opt.coarse_factor)
+    assert not checkpoint and not ply_path
     if checkpoint:
         (model_params, first_iter) = torch.load(checkpoint)
         gaussians.restore(model_params, opt)
 
-    iter_start = torch.cuda.Event(enable_timing = True)
-    iter_end = torch.cuda.Event(enable_timing = True)
+    iter_start = torch.cuda.Event(enable_timing=True)
+    iter_end = torch.cuda.Event(enable_timing=True)
 
-    skipped_updates = 0
-    viewpoint_stack = None
+    pilot = Pilot(gaussians, opt, scene)
+    first_iter = pilot.first
+    viewpoint_stack = pilot.remaining()
     ema_loss_for_log = 0.0
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
     first_iter += 1
-    for iteration in range(first_iter, opt.iterations + 1):        
-        # network gui not available in octree-gs yet
-        if network_gui.conn == None:
-            network_gui.try_connect()
-        while network_gui.conn != None:
-            try:
-                net_image_bytes = None
-                custom_cam, do_training, pipe.compute_cov3D_python, keep_alive, scaling_modifer = network_gui.receive()
-                if custom_cam != None:
-                    net_image = render(custom_cam, gaussians, pipe, background, scaling_modifer)["render"]
-                    net_image_bytes = memoryview((torch.clamp(net_image, min=0, max=1.0) * 255).byte().permute(1, 2, 0).contiguous().cpu().numpy())
-                network_gui.send(net_image_bytes, dataset.source_path)
-                if do_training and ((iteration < int(opt.iterations)) or not keep_alive):
-                    break
-            except Exception as e:
-                network_gui.conn = None
-
+    torch.cuda.reset_peak_memory_stats()
+    elapsed_beg = time.perf_counter()
+    for iteration in range(first_iter, opt.iterations + 1):
+        prof = [] if any(k <= iteration < k + 25 for k in windows) else None
+        mark(prof, "start")
         iter_start.record()
 
         gaussians.update_learning_rate(iteration)
 
         if dataset.random_background:
-            bg_color = [np.random.random(),np.random.random(),np.random.random()] 
+            bg_color = [np.random.random(), np.random.random(), np.random.random()]
         elif dataset.white_background:
             bg_color = [1.0, 1.0, 1.0]
         else:
             bg_color = [0.0, 0.0, 0.0]
         background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
-        
+
         # Pick a random Camera
         if not viewpoint_stack:
             viewpoint_stack = scene.getTrainCameras().copy()
-        viewpoint_cam = viewpoint_stack.pop(randint(0, len(viewpoint_stack)-1))
+        if iteration == 1 and os.environ["RL_RUN"] == "2":
+            import random
+
+            random.seed(1)
+        viewpoint_cam = viewpoint_stack.pop(randint(0, len(viewpoint_stack) - 1))
 
         # Render
         if (iteration - 1) == debug_from:
             pipe.debug = True
-        
-        gaussians.set_anchor_mask(viewpoint_cam.camera_center, iteration, viewpoint_cam.resolution_scale)
-        voxel_visible_mask = prefilter_voxel(viewpoint_cam, gaussians, pipe, background)
-        retain_grad = (iteration < opt.update_until and iteration >= 0)
-        need_plane_depth = plane_constraint.needs_depth(iteration)
-        render_pkg = render(viewpoint_cam, gaussians, pipe, background,
-                            visible_mask=voxel_visible_mask, retain_grad=retain_grad,
-                            render_depth=need_plane_depth, detach_depth=True)
-        if need_plane_depth:
-            plane_constraint.update(render_pkg, viewpoint_cam, iteration)
-        
-        image, viewspace_point_tensor, visibility_filter, offset_selection_mask, radii, scaling, opacity = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["selection_mask"], render_pkg["radii"], render_pkg["scaling"], render_pkg["neural_opacity"]
 
+        mark(prof, "setup")
+        gaussians.set_anchor_mask(
+            viewpoint_cam.camera_center, iteration, viewpoint_cam.resolution_scale
+        )
+        voxel_visible_mask = prefilter_voxel(viewpoint_cam, gaussians, pipe, background)
+        mark(prof, "visibility")
+        retain_grad = iteration < opt.update_until and iteration >= 0
+        need_geometry = geometry_active(opt, iteration)
+        render_pkg = render(
+            viewpoint_cam,
+            gaussians,
+            pipe,
+            background,
+            visible_mask=voxel_visible_mask,
+            retain_grad=retain_grad,
+            render_depth=need_geometry or pilot.constraint.needs_depth(iteration),
+            detach_depth=not need_geometry,
+        )
+
+        (
+            image,
+            viewspace_point_tensor,
+            visibility_filter,
+            offset_selection_mask,
+            radii,
+            scaling,
+            opacity,
+        ) = (
+            render_pkg["render"],
+            render_pkg["viewspace_points"],
+            render_pkg["visibility_filter"],
+            render_pkg["selection_mask"],
+            render_pkg["radii"],
+            render_pkg["scaling"],
+            render_pkg["neural_opacity"],
+        )
+
+        mark(prof, "renderer")
         gt_image = viewpoint_cam.original_image.cuda()
         Ll1 = l1_loss(image, gt_image)
 
-        ssim_loss = (1.0 - train_ssim(image, gt_image))
+        mark(prof, "l1")
+        ssim_loss = 1.0 - training_ssim(image, gt_image)
+        mark(prof, "ssim")
         if scaling.shape[0] > 0:
             scaling_reg = scaling.prod(dim=1).mean()
         else:
             scaling_reg = torch.tensor(0.0, device="cuda")
-        loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * ssim_loss + 0.01*scaling_reg
+        loss = (
+            (1.0 - opt.lambda_dssim) * Ll1
+            + opt.lambda_dssim * ssim_loss
+            + 0.01 * scaling_reg
+        )
 
-        distance_due, normal_due = plane_constraint.scheduled_losses(iteration)
-        if distance_due or normal_due:
-            plane_loss, plane_normal_loss, plane_stats = plane_constraint.loss_components(
-                render_pkg, gaussians, voxel_visible_mask, distance_due=distance_due, normal_due=normal_due)
-            loss = loss + opt.lambda_plane * plane_loss + opt.lambda_plane_normal * plane_normal_loss
-            if tb_writer:
-                if distance_due:
-                    tb_writer.add_scalar('plane/loss', plane_loss.item(), iteration)
-                if normal_due:
-                    tb_writer.add_scalar('plane/normal_loss', plane_normal_loss.item(), iteration)
-                for key, value in plane_stats.items():
-                    tb_writer.add_scalar('plane/' + key, value, iteration)
-            if iteration % opt.plane_refresh_interval == 0 and logger:
-                logger.info('[ITER %d] plane loss %.6g, matched anchors %d, gaussians %d, patches %d, normal loss %.6g, normal gaussians %d, normal angle %.3f deg, distance_due=%d normal_due=%d',
-                            iteration, plane_loss.item(), plane_stats['anchors'],
-                            plane_stats['gaussians'], plane_stats['patches'], plane_normal_loss.item(),
-                            plane_stats['normal_gaussians'], plane_stats['normal_angle_deg'], distance_due, normal_due)
+        mark(prof, "regularizers")
+        loss = loss + pilot.observe_and_loss(
+            viewpoint_cam, render_pkg, voxel_visible_mask, iteration
+        )
+        dist_loss, normal_loss = geometry_losses(viewpoint_cam, render_pkg, opt, iteration)
+        loss = loss + dist_loss + normal_loss
         loss.backward()
-        invalid = invalid_training_gradients(
-            loss, gaussians.optimizer, viewspace_point_tensor.grad if retain_grad else None)
-        if invalid:
-            skipped_updates += 1
-            gaussians.optimizer.zero_grad(set_to_none=True)
-            logger.warning(
-                "[ITER %d] Skipped invalid update: camera=%s groups=%s total=%g "
-                "l1=%g dssim=%g scale=%g plane_distance=%s plane_normal=%s",
-                iteration, viewpoint_cam.image_name, ",".join(invalid), loss.item(),
-                Ll1.item(), ssim_loss.item(), scaling_reg.item(),
-                plane_loss.item() if distance_due else None,
-                plane_normal_loss.item() if normal_due else None)
+        log_geometry(logger, tb_writer, iteration, dist_loss, normal_loss)
+        pilot.check_gradients(iteration, viewspace_point_tensor, loss)
 
-        
+        mark(prof, "backward")
         iter_end.record()
 
         with torch.no_grad():
             # Progress bar
-            if not invalid:
-                ema_loss_for_log = 0.4 * loss.item() + 0.6 * ema_loss_for_log
+            ema_loss_for_log = 0.4 * loss.item() + 0.6 * ema_loss_for_log
 
             if iteration % 10 == 0:
                 progress_bar.set_postfix({"Loss": f"{ema_loss_for_log:.{7}f}"})
@@ -233,57 +258,135 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
                 progress_bar.close()
 
             # Log and save
-            training_report(tb_writer, dataset_name, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background), wandb, logger)
-            if (iteration in saving_iterations):
-                logger.info("\n[ITER {}] Saving Gaussians".format(iteration))
-                scene.save(iteration)
-            
+            training_report(
+                tb_writer,
+                dataset_name,
+                iteration,
+                Ll1,
+                loss,
+                l1_loss,
+                iter_start.elapsed_time(iter_end),
+                testing_iterations,
+                scene,
+                render,
+                (pipe, background),
+                wandb,
+                logger,
+            )
             # densification
-            if not invalid and opt.start_stat < iteration < opt.update_until:
+            if iteration < opt.update_until and iteration > opt.start_stat:
                 # add statis
-                gaussians.training_statis(viewspace_point_tensor, opacity, visibility_filter, offset_selection_mask, voxel_visible_mask)
-                
+                gaussians.training_statis(
+                    viewspace_point_tensor,
+                    opacity,
+                    visibility_filter,
+                    offset_selection_mask,
+                    voxel_visible_mask,
+                )
+
                 # densification
-                if opt.update_anchor and iteration > opt.update_from and iteration % opt.update_interval == 0:
+                if (
+                    opt.update_anchor
+                    and iteration > opt.update_from
+                    and iteration % opt.update_interval == 0
+                ):
                     gaussians.adjust_anchor(
                         iteration=iteration,
-                        check_interval=opt.update_interval, 
+                        check_interval=opt.update_interval,
                         success_threshold=opt.success_threshold,
-                        grad_threshold=opt.densify_grad_threshold, 
+                        grad_threshold=opt.densify_grad_threshold,
                         update_ratio=dataset.update_ratio,
                         extra_ratio=dataset.extra_ratio,
                         extra_up=dataset.extra_up,
-                        min_opacity=opt.min_opacity
+                        min_opacity=opt.min_opacity,
                     )
             elif iteration == opt.update_until:
                 del gaussians.opacity_accum
                 del gaussians.offset_gradient_accum
                 del gaussians.offset_denom
                 torch.cuda.empty_cache()
-                    
+
+            mark(prof, "anchor_update")
             # Optimizer step
-            if not invalid and iteration < opt.iterations:
+            if iteration < opt.iterations:
                 gaussians.optimizer.step()
-                gaussians.optimizer.zero_grad(set_to_none = True)
-            if (iteration in checkpoint_iterations):
+                gaussians.optimizer.zero_grad(set_to_none=True)
+            mark(prof, "optimizer")
+            pilot.after_step(iteration, viewpoint_stack)
+            if iteration in checkpoint_iterations:
                 logger.info("\n[ITER {}] Saving Checkpoint".format(iteration))
-                torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt" + str(iteration) + ".pth")
+                torch.save(
+                    (gaussians.capture(), iteration),
+                    scene.model_path + "/chkpnt" + str(iteration) + ".pth",
+                )
 
-    logger.info("Iterations with invalid gradients or loss: %d", skipped_updates)
+        if prof:
+            prof[-1][1].synchronize()
+            timings.append(
+                dict(
+                    iteration=iteration,
+                    **{
+                        name: prev.elapsed_time(curr)
+                        for (_, prev), (name, curr) in zip(prof, prof[1:])
+                    },
+                )
+            )
+        if iteration % 10 == 0 and os.environ.get("DTU_FINITE_DIAG") == "1":
+            flags = [
+                torch.isfinite(t).all()
+                for t in (gaussians.get_anchor, gaussians._scaling, gaussians._offset)
+            ]
+            status = torch.stack(flags).tolist()
+            if not all(status):
+                failed_fields = [
+                    name
+                    for name, ok in zip(("anchor", "scaling", "offset"), status)
+                    if not ok
+                ]
+                diagnostic_path = os.path.join(
+                    dataset.model_path, "nonfinite_diagnostic.json"
+                )
+                with open(diagnostic_path, "w") as f:
+                    json.dump(
+                        {
+                            "iteration": iteration,
+                            "camera": viewpoint_cam.image_name,
+                            "fields": failed_fields,
+                        },
+                        f,
+                    )
+                raise FloatingPointError(
+                    f"First nonfinite check at {iteration}: {failed_fields}; camera={viewpoint_cam.image_name}"
+                )
+        if iteration % 500 == 0 or iteration == opt.iterations:
+            torch.cuda.synchronize()
+            with open(
+                os.path.join(dataset.model_path, "training_profile.json"), "w"
+            ) as f:
+                json.dump(
+                    dict(
+                        iteration=iteration,
+                        seconds=time.perf_counter() - elapsed_beg,
+                        peak_bytes=torch.cuda.max_memory_allocated(),
+                        anchor_count=len(gaussians.get_anchor),
+                        timings=timings,
+                    ),
+                    f,
+                )
 
 
-def prepare_output_and_logger(args):    
+def prepare_output_and_logger(args):
     if not args.model_path:
-        if os.getenv('OAR_JOB_ID'):
-            unique_str=os.getenv('OAR_JOB_ID')
+        if os.getenv("OAR_JOB_ID"):
+            unique_str = os.getenv("OAR_JOB_ID")
         else:
             unique_str = str(uuid.uuid4())
         args.model_path = os.path.join("./output/", unique_str[0:10])
-        
+
     # Set up output folder
     print("Output folder: {}".format(args.model_path))
-    os.makedirs(args.model_path, exist_ok = True)
-    with open(os.path.join(args.model_path, "cfg_args"), 'w') as cfg_log_f:
+    os.makedirs(args.model_path, exist_ok=True)
+    with open(os.path.join(args.model_path, "cfg_args"), "w") as cfg_log_f:
         cfg_log_f.write(str(Namespace(**vars(args))))
 
     # Create Tensorboard writer
@@ -294,248 +397,167 @@ def prepare_output_and_logger(args):
         print("Tensorboard not available: not logging progress")
     return tb_writer
 
-def training_report(tb_writer, dataset_name, iteration, Ll1, loss, l1_loss, elapsed, testing_iterations, scene : Scene, renderFunc, renderArgs, wandb=None, logger=None):
-    if tb_writer:
-        tb_writer.add_scalar(f'{dataset_name}/train_loss_patches/l1_loss', Ll1.item(), iteration)
-        tb_writer.add_scalar(f'{dataset_name}/train_loss_patches/total_loss', loss.item(), iteration)
-        tb_writer.add_scalar(f'{dataset_name}/iter_time', elapsed, iteration)
 
+def training_report(
+    tb_writer,
+    dataset_name,
+    iteration,
+    Ll1,
+    loss,
+    l1_loss,
+    elapsed,
+    testing_iterations,
+    scene: Scene,
+    renderFunc,
+    renderArgs,
+    wandb=None,
+    logger=None,
+):
+    if tb_writer:
+        tb_writer.add_scalar(
+            f"{dataset_name}/train_loss_patches/l1_loss", Ll1.item(), iteration
+        )
+        tb_writer.add_scalar(
+            f"{dataset_name}/train_loss_patches/total_loss", loss.item(), iteration
+        )
+        tb_writer.add_scalar(f"{dataset_name}/iter_time", elapsed, iteration)
 
     if wandb is not None:
-        wandb.log({"train_l1_loss":Ll1, 'train_total_loss':loss, })
-    
+        wandb.log(
+            {
+                "train_l1_loss": Ll1,
+                "train_total_loss": loss,
+            }
+        )
+
     # Report test and samples of training set
     if iteration in testing_iterations:
         scene.gaussians.eval()
         torch.cuda.empty_cache()
-        
-        validation_configs = ({'name': 'test', 'cameras' : scene.getTestCameras()}, 
-                                  {'name': 'train', 'cameras' : [scene.getTrainCameras()[idx % len(scene.getTrainCameras())] for idx in range(5, 30, 5)]})
+
+        validation_configs = (
+            {"name": "test", "cameras": scene.getTestCameras()},
+            {
+                "name": "train",
+                "cameras": [
+                    scene.getTrainCameras()[idx % len(scene.getTrainCameras())]
+                    for idx in range(5, 30, 5)
+                ],
+            },
+        )
 
         for config in validation_configs:
-            if config['cameras'] and len(config['cameras']) > 0:
+            if config["cameras"] and len(config["cameras"]) > 0:
                 l1_test = 0.0
                 psnr_test = 0.0
-                
+
                 if wandb is not None:
                     gt_image_list = []
                     render_image_list = []
                     errormap_list = []
 
-                for idx, viewpoint in enumerate(config['cameras']):
-                    scene.gaussians.set_anchor_mask(viewpoint.camera_center, iteration, viewpoint.resolution_scale)
-                    voxel_visible_mask = prefilter_voxel(viewpoint, scene.gaussians, *renderArgs)
-                    image = torch.clamp(renderFunc(viewpoint, scene.gaussians, *renderArgs, visible_mask=voxel_visible_mask)["render"], 0.0, 1.0)
-                    gt_image = torch.clamp(viewpoint.original_image.to("cuda"), 0.0, 1.0)
+                for idx, viewpoint in enumerate(config["cameras"]):
+                    scene.gaussians.set_anchor_mask(
+                        viewpoint.camera_center, iteration, viewpoint.resolution_scale
+                    )
+                    voxel_visible_mask = prefilter_voxel(
+                        viewpoint, scene.gaussians, *renderArgs
+                    )
+                    image = torch.clamp(
+                        renderFunc(
+                            viewpoint,
+                            scene.gaussians,
+                            *renderArgs,
+                            visible_mask=voxel_visible_mask,
+                        )["render"],
+                        0.0,
+                        1.0,
+                    )
+                    gt_image = torch.clamp(
+                        viewpoint.original_image.to("cuda"), 0.0, 1.0
+                    )
                     if tb_writer and (idx < 30):
-                        tb_writer.add_images(f'{dataset_name}/'+config['name'] + "_view_{}/render".format(viewpoint.image_name), image[None], global_step=iteration)
-                        tb_writer.add_images(f'{dataset_name}/'+config['name'] + "_view_{}/errormap".format(viewpoint.image_name), (gt_image[None]-image[None]).abs(), global_step=iteration)
+                        tb_writer.add_images(
+                            f"{dataset_name}/"
+                            + config["name"]
+                            + "_view_{}/render".format(viewpoint.image_name),
+                            image[None],
+                            global_step=iteration,
+                        )
+                        tb_writer.add_images(
+                            f"{dataset_name}/"
+                            + config["name"]
+                            + "_view_{}/errormap".format(viewpoint.image_name),
+                            (gt_image[None] - image[None]).abs(),
+                            global_step=iteration,
+                        )
 
                         if wandb:
                             render_image_list.append(image[None])
-                            errormap_list.append((gt_image[None]-image[None]).abs())
-                            
+                            errormap_list.append((gt_image[None] - image[None]).abs())
+
                         if iteration == testing_iterations[0]:
-                            tb_writer.add_images(f'{dataset_name}/'+config['name'] + "_view_{}/ground_truth".format(viewpoint.image_name), gt_image[None], global_step=iteration)
+                            tb_writer.add_images(
+                                f"{dataset_name}/"
+                                + config["name"]
+                                + "_view_{}/ground_truth".format(viewpoint.image_name),
+                                gt_image[None],
+                                global_step=iteration,
+                            )
                             if wandb:
                                 gt_image_list.append(gt_image[None])
 
                     l1_test += l1_loss(image, gt_image).mean().double()
                     psnr_test += psnr(image, gt_image).mean().double()
 
-                
-                
-                psnr_test /= len(config['cameras'])
-                l1_test /= len(config['cameras'])          
-                logger.info("\n[ITER {}] Evaluating {}: L1 {} PSNR {}".format(iteration, config['name'], l1_test, psnr_test))
+                psnr_test /= len(config["cameras"])
+                l1_test /= len(config["cameras"])
+                logger.info(
+                    "\n[ITER {}] Evaluating {}: L1 {} PSNR {}".format(
+                        iteration, config["name"], l1_test, psnr_test
+                    )
+                )
 
-                
                 if tb_writer:
-                    tb_writer.add_scalar(f'{dataset_name}/'+config['name'] + '/loss_viewpoint - l1_loss', l1_test, iteration)
-                    tb_writer.add_scalar(f'{dataset_name}/'+config['name'] + '/loss_viewpoint - psnr', psnr_test, iteration)
+                    tb_writer.add_scalar(
+                        f"{dataset_name}/"
+                        + config["name"]
+                        + "/loss_viewpoint - l1_loss",
+                        l1_test,
+                        iteration,
+                    )
+                    tb_writer.add_scalar(
+                        f"{dataset_name}/" + config["name"] + "/loss_viewpoint - psnr",
+                        psnr_test,
+                        iteration,
+                    )
                 if wandb is not None:
-                    wandb.log({f"{config['name']}_loss_viewpoint_l1_loss":l1_test, f"{config['name']}_PSNR":psnr_test})
+                    wandb.log(
+                        {
+                            f"{config['name']}_loss_viewpoint_l1_loss": l1_test,
+                            f"{config['name']}_PSNR": psnr_test,
+                        }
+                    )
 
         if tb_writer:
             # tb_writer.add_histogram(f'{dataset_name}/'+"scene/opacity_histogram", scene.gaussians.get_opacity, iteration)
-            tb_writer.add_scalar(f'{dataset_name}/'+'total_points', scene.gaussians.get_anchor.shape[0], iteration)
+            tb_writer.add_scalar(
+                f"{dataset_name}/" + "total_points",
+                scene.gaussians.get_anchor.shape[0],
+                iteration,
+            )
         torch.cuda.empty_cache()
 
         scene.gaussians.train()
 
-def render_set(model_path, name, iteration, views, gaussians, pipeline, background):
-    render_path = os.path.join(model_path, name, "ours_{}".format(iteration), "renders")
-    error_path = os.path.join(model_path, name, "ours_{}".format(iteration), "errors")
-    gts_path = os.path.join(model_path, name, "ours_{}".format(iteration), "gt")
-    makedirs(render_path, exist_ok=True)
-    makedirs(error_path, exist_ok=True)
-    makedirs(gts_path, exist_ok=True)
-    
-    t_list = []
-    visible_count_list = []
-    per_view_dict = {}
-    for idx, view in enumerate(tqdm(views, desc="Rendering progress")):
-        
-        torch.cuda.synchronize();t_start = time.time()
-        
-        gaussians.set_anchor_mask(view.camera_center, iteration, view.resolution_scale)
-        voxel_visible_mask = prefilter_voxel(view, gaussians, pipeline, background)
-        render_pkg = render(view, gaussians, pipeline, background, visible_mask=voxel_visible_mask)
-        torch.cuda.synchronize();t_end = time.time()
 
-        t_list.append(t_end - t_start)
-
-        # renders
-        rendering = torch.clamp(render_pkg["render"], 0.0, 1.0)
-        visible_count = render_pkg["visibility_filter"].sum()
-        visible_count_list.append(visible_count)
-
-        # gts
-        gt = view.original_image[0:3, :, :]
-        
-        # error maps
-        if gt.device != rendering.device:
-            rendering = rendering.to(gt.device)
-        errormap = (rendering - gt).abs()
-
-        torchvision.utils.save_image(rendering, os.path.join(render_path, '{0:05d}'.format(idx) + ".png"))
-        torchvision.utils.save_image(errormap, os.path.join(error_path, '{0:05d}'.format(idx) + ".png"))
-        torchvision.utils.save_image(gt, os.path.join(gts_path, '{0:05d}'.format(idx) + ".png"))
-        per_view_dict['{0:05d}'.format(idx) + ".png"] = visible_count.item()
-        
-    with open(os.path.join(model_path, name, "ours_{}".format(iteration), "per_view_count.json"), 'w') as fp:
-            json.dump(per_view_dict, fp, indent=True)
-    
-    return t_list, visible_count_list
-
-def render_sets(dataset : ModelParams, iteration : int, pipeline : PipelineParams, skip_train=False, skip_test=False, wandb=None, tb_writer=None, dataset_name=None, logger=None):
-    with torch.no_grad():
-        gaussians = GaussianModel(
-            dataset.feat_dim, dataset.n_offsets, dataset.fork, dataset.use_feat_bank, dataset.appearance_dim, 
-            dataset.add_opacity_dist, dataset.add_cov_dist, dataset.add_color_dist, dataset.add_level, 
-            dataset.visible_threshold, dataset.dist2level, dataset.base_layer, dataset.progressive, dataset.extend
-        )
-        scene = Scene(dataset, gaussians, load_iteration=iteration, shuffle=False, resolution_scales=dataset.resolution_scales)
-        gaussians.eval()
-
-        if dataset.random_background:
-            bg_color = [np.random.random(),np.random.random(),np.random.random()] 
-        elif dataset.white_background:
-            bg_color = [1.0, 1.0, 1.0]
-        else:
-            bg_color = [0.0, 0.0, 0.0]
-        background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
-        if not os.path.exists(dataset.model_path):
-            os.makedirs(dataset.model_path)
-
-        if not skip_train:
-            t_train_list, visible_count  = render_set(dataset.model_path, "train", scene.loaded_iter, scene.getTrainCameras(), gaussians, pipeline, background)
-            train_fps = 1.0 / torch.tensor(t_train_list[5:]).mean()
-            logger.info(f'Train FPS: \033[1;35m{train_fps.item():.5f}\033[0m')
-            if wandb is not None:
-                wandb.log({"train_fps":train_fps.item(), })
-
-        if not skip_test:
-            t_test_list, visible_count = render_set(dataset.model_path, "test", scene.loaded_iter, scene.getTestCameras(), gaussians, pipeline, background)
-            test_fps = 1.0 / torch.tensor(t_test_list[5:]).mean()
-            logger.info(f'Test FPS: \033[1;35m{test_fps.item():.5f}\033[0m')
-            if tb_writer:
-                tb_writer.add_scalar(f'{dataset_name}/test_FPS', test_fps.item(), 0)
-            if wandb is not None:
-                wandb.log({"test_fps":test_fps, })
-    
-    return visible_count
-
-
-def readImages(renders_dir, gt_dir):
-    renders = []
-    gts = []
-    image_names = []
-    for fname in os.listdir(renders_dir):
-        render = Image.open(renders_dir / fname)
-        gt = Image.open(gt_dir / fname)
-        renders.append(tf.to_tensor(render).unsqueeze(0)[:, :3, :, :].cuda())
-        gts.append(tf.to_tensor(gt).unsqueeze(0)[:, :3, :, :].cuda())
-        image_names.append(fname)
-    return renders, gts, image_names
-
-
-def evaluate(model_paths, eval_name, visible_count=None, wandb=None, tb_writer=None, dataset_name=None, logger=None):
-
-    full_dict = {}
-    per_view_dict = {}
-    full_dict_polytopeonly = {}
-    per_view_dict_polytopeonly = {}
-    print("")
-    
-    scene_dir = model_paths
-    full_dict[scene_dir] = {}
-    per_view_dict[scene_dir] = {}
-    full_dict_polytopeonly[scene_dir] = {}
-    per_view_dict_polytopeonly[scene_dir] = {}
-
-    test_dir = Path(scene_dir) / eval_name
-
-    for method in os.listdir(test_dir):
-
-        full_dict[scene_dir][method] = {}
-        per_view_dict[scene_dir][method] = {}
-        full_dict_polytopeonly[scene_dir][method] = {}
-        per_view_dict_polytopeonly[scene_dir][method] = {}
-
-        method_dir = test_dir / method
-        gt_dir = method_dir/ "gt"
-        renders_dir = method_dir / "renders"
-        renders, gts, image_names = readImages(renders_dir, gt_dir)
-
-        ssims = []
-        psnrs = []
-        lpipss = []
-
-        for idx in tqdm(range(len(renders)), desc="Metric evaluation progress"):
-            ssims.append(ssim(renders[idx], gts[idx]))
-            psnrs.append(psnr(renders[idx], gts[idx]))
-            lpipss.append(lpips_fn(renders[idx], gts[idx]).detach())
-        
-        if wandb is not None:
-            wandb.log({"test_SSIMS":torch.stack(ssims).mean().item(), })
-            wandb.log({"test_PSNR_final":torch.stack(psnrs).mean().item(), })
-            wandb.log({"test_LPIPS":torch.stack(lpipss).mean().item(), })
-
-        logger.info(f"model_paths: \033[1;35m{model_paths}\033[0m")
-        logger.info("  SSIM : \033[1;35m{:>12.7f}\033[0m".format(torch.tensor(ssims).mean(), ".5"))
-        logger.info("  PSNR : \033[1;35m{:>12.7f}\033[0m".format(torch.tensor(psnrs).mean(), ".5"))
-        logger.info("  LPIPS: \033[1;35m{:>12.7f}\033[0m".format(torch.tensor(lpipss).mean(), ".5"))
-        print("")
-
-
-        if tb_writer:
-            tb_writer.add_scalar(f'{dataset_name}/SSIM', torch.tensor(ssims).mean().item(), 0)
-            tb_writer.add_scalar(f'{dataset_name}/PSNR', torch.tensor(psnrs).mean().item(), 0)
-            tb_writer.add_scalar(f'{dataset_name}/LPIPS', torch.tensor(lpipss).mean().item(), 0)
-            
-            tb_writer.add_scalar(f'{dataset_name}/VISIBLE_NUMS', torch.tensor(visible_count).mean().item(), 0)
-        
-        full_dict[scene_dir][method].update({"SSIM": torch.tensor(ssims).mean().item(),
-                                                "PSNR": torch.tensor(psnrs).mean().item(),
-                                                "LPIPS": torch.tensor(lpipss).mean().item()})
-        per_view_dict[scene_dir][method].update({"SSIM": {name: ssim for ssim, name in zip(torch.tensor(ssims).tolist(), image_names)},
-                                                    "PSNR": {name: psnr for psnr, name in zip(torch.tensor(psnrs).tolist(), image_names)},
-                                                    "LPIPS": {name: lp for lp, name in zip(torch.tensor(lpipss).tolist(), image_names)},
-                                                    "VISIBLE_COUNT": {name: vc for vc, name in zip(torch.tensor(visible_count).tolist(), image_names)}})
-
-    with open(scene_dir + "/results.json", 'w') as fp:
-        json.dump(full_dict[scene_dir], fp, indent=True)
-    with open(scene_dir + "/per_view.json", 'w') as fp:
-        json.dump(per_view_dict[scene_dir], fp, indent=True)
-    
 def get_logger(path):
     import logging
 
     logger = logging.getLogger()
-    logger.setLevel(logging.INFO) 
+    logger.setLevel(logging.INFO)
     fileinfo = logging.FileHandler(os.path.join(path, "outputs.log"))
-    fileinfo.setLevel(logging.INFO) 
+    fileinfo.setLevel(logging.INFO)
     controlshow = logging.StreamHandler()
     controlshow.setLevel(logging.INFO)
     formatter = logging.Formatter("%(asctime)s - %(levelname)s: %(message)s")
@@ -547,33 +569,48 @@ def get_logger(path):
 
     return logger
 
+
 if __name__ == "__main__":
     # Set up command line argument parser
     parser = ArgumentParser(description="Training script parameters")
     lp = ModelParams(parser)
     op = OptimizationParams(parser)
     pp = PipelineParams(parser)
-    parser.add_argument('--ip', type=str, default="127.0.0.1")
-    parser.add_argument('--port', type=int, default=6009)
-    parser.add_argument('--debug_from', type=int, default=-1)
-    parser.add_argument('--detect_anomaly', action='store_true', default=False)
-    parser.add_argument('--warmup', action='store_true', default=False)
-    parser.add_argument('--use_wandb', action='store_true', default=False)
+    parser.set_defaults(plane_loss_interval=5, eval=True, progressive=True, resolution=-1,
+                        appearance_dim=0, base_layer=10, visible_threshold=-1.0)
+    parser.add_argument("--run", choices=["1", "2"], default="1")
+    parser.add_argument("--ip", type=str, default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=6009)
+    parser.add_argument("--debug_from", type=int, default=-1)
+    parser.add_argument("--detect_anomaly", action="store_true", default=False)
+    parser.add_argument("--warmup", action="store_true", default=False)
+    parser.add_argument("--use_wandb", action="store_true", default=False)
     parser.add_argument("--test_iterations", nargs="+", type=int, default=[-1])
     parser.add_argument("--save_iterations", nargs="+", type=int, default=[-1])
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("--checkpoint_iterations", nargs="+", type=int, default=[])
-    parser.add_argument("--start_checkpoint", type=str, default = None)
-    parser.add_argument("--gpu", type=str, default = '-1')
+    parser.add_argument("--start_checkpoint", type=str, default=None)
+    parser.add_argument("--gpu", type=str, default="-1")
     args = parser.parse_args(sys.argv[1:])
+    validate_geometry(parser, args)
+    if not args.source_path or not args.model_path:
+        parser.error("Supply -s SCENE and -m MODEL")
+    if args.iterations < 1:
+        parser.error("--iterations must be positive")
+    if args.start_checkpoint:
+        parser.error("Patch-RL starts from scratch. Resume is not supported.")
+    if args.plane_loss_interval < 1:
+        parser.error("--plane_loss_interval must be positive")
 
     # enable logging
     model_path = args.model_path
+    if Path(model_path, "cfg_args").exists() or Path(model_path, "point_cloud").exists():
+        parser.error(f"Refusing to overwrite existing training output: {model_path}")
     os.makedirs(model_path, exist_ok=True)
 
     logger = get_logger(model_path)
 
-    logger.info(f'args: {args}')
+    logger.info(f"args: {args}")
 
     if args.test_iterations[0] == -1:
         args.test_iterations = [i for i in range(10000, args.iterations + 1, 10000)]
@@ -587,20 +624,14 @@ if __name__ == "__main__":
         args.save_iterations.append(args.iterations)
     print(args.save_iterations)
 
-    if args.gpu != '-1':
-        os.environ['CUDA_VISIBLE_DEVICES'] = str(args.gpu)
-        os.system("echo $CUDA_VISIBLE_DEVICES")
-        logger.info(f'using GPU {args.gpu}')
+    if args.gpu != "-1":
+        logger.info(f"using GPU {args.gpu}")
 
-    try:
-        saveRuntimeCode(os.path.join(args.model_path, 'backup'))
-    except:
-        logger.info(f'save code failed~')
-        
-    dataset = args.source_path.split('/')[-1]
-    exp_name = args.model_path.split('/')[-2]
-    
+    dataset = args.source_path.split("/")[-1]
+    exp_name = Path(args.model_path).parent.name
+
     if args.use_wandb:
+        import wandb
         wandb.login()
         run = wandb.init(
             # Set the project where this run will be logged
@@ -608,40 +639,29 @@ if __name__ == "__main__":
             name=exp_name,
             # Track hyperparameters and run metadata
             settings=wandb.Settings(start_method="fork"),
-            config=vars(args)
+            config=vars(args),
         )
     else:
         wandb = None
-    
+
     logger.info("Optimizing " + args.model_path)
 
     # Initialize system state (RNG)
     safe_state(args.quiet)
 
-    # Start GUI server, configure and run training
-    network_gui.init(args.ip, args.port)
     torch.autograd.set_detect_anomaly(args.detect_anomaly)
-    
+
     # training
-    training(lp.extract(args), op.extract(args), pp.extract(args), dataset,  args.test_iterations, args.save_iterations, args.checkpoint_iterations, args.start_checkpoint, args.debug_from, wandb, logger)
-    if args.warmup:
-        logger.info("\n Warmup finished! Reboot from last checkpoints")
-        new_ply_path = os.path.join(args.model_path, f'point_cloud/iteration_{args.iterations}', 'point_cloud.ply')
-        training(lp.extract(args), op.extract(args), pp.extract(args), dataset,  args.test_iterations, args.save_iterations, args.checkpoint_iterations, args.start_checkpoint, args.debug_from, wandb=wandb, logger=logger, ply_path=new_ply_path)
-
-    # All done
-    logger.info("\nTraining complete.")
-
-    # rendering
-    logger.info(f'\nStarting Rendering~')
-    if args.eval:
-        visible_count = render_sets(lp.extract(args), -1, pp.extract(args), skip_train=True, skip_test=False, wandb=wandb, logger=logger)
-    else:
-        visible_count = render_sets(lp.extract(args), -1, pp.extract(args), skip_train=False, skip_test=True, wandb=wandb, logger=logger)
-    logger.info("\nRendering complete.")
-
-    # calc metrics
-    logger.info("\n Starting evaluation...")
-    eval_name = 'test' if args.eval else 'train'
-    evaluate(args.model_path, eval_name, visible_count=visible_count, wandb=wandb, logger=logger)
-    logger.info("\nEvaluating complete.")
+    training(
+        lp.extract(args),
+        op.extract(args),
+        pp.extract(args),
+        dataset,
+        args.test_iterations,
+        args.save_iterations,
+        args.checkpoint_iterations,
+        args.start_checkpoint,
+        args.debug_from,
+        wandb,
+        logger,
+    )

@@ -1,5 +1,6 @@
 """DTU mesh distances in mm following hbb1/2d-gaussian-splatting/scripts/eval_dtu."""
 import argparse
+import os
 import csv
 import json
 from pathlib import Path
@@ -167,24 +168,17 @@ def mesh_path(args, scan):
         return args.mesh
     scene = args.model_root / f"scan{scan}"
     suffix = Path("mesh") / f"iteration_{args.iterations}" / "fuse_post.ply"
-    if args.logdir == "baseline":
-        runs = sorted((scene / "baseline").glob("????-??-??_??:??:??"), reverse=True)
-        for run in runs:
-            mesh = run / suffix
-            if mesh.is_file() and mesh.stat().st_size > 0:
-                return mesh
-        raise FileNotFoundError(f"No exported {suffix} under {scene}/baseline/<timestamp>")
     return scene / args.logdir / suffix
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Evaluate Octree-GS DTU meshes in millimetres using the 2DGS protocol")
+    parser = argparse.ArgumentParser(description="Evaluate Patch-RL DTU meshes in millimetres using the 2DGS protocol")
     parser.add_argument("-d", "--scan", action="append", type=scan_id, help="Repeat to select scans (default: all 15)")
-    parser.add_argument("-l", "--logdir", default="baseline",
-                        help="Default: latest baseline run with an exported mesh per scan. Use baseline/<timestamp> to pin a run.")
+    parser.add_argument("-l", "--logdir", default="", help="Patch-RL experiment directory")
+    parser.add_argument("--run", type=int, choices=(1, 2), default=1)
     parser.add_argument("--iterations", "--iteration", type=int, default=40000)
-    parser.add_argument("--model-root", type=Path, default=Path("outputs/DTU"), help="Root containing scan directories (default: outputs/DTU)")
-    parser.add_argument("--data-root", type=Path, default=Path("/mnt/nvme1n1/zhutianchi/AD/dataset/DTU"))
+    parser.add_argument("--model-root", type=Path, help="Explicit scan parent, with -l relative to each scan")
+    parser.add_argument("--data-root", type=Path, default=Path(os.getenv("DTU_DATA_ROOT", "/mnt/nvme1n1/zhutianchi/AD/dataset/DTU")))
     parser.add_argument("--gt", type=Path, help="Root containing Points/stl and ObsMask (default: data root)")
     parser.add_argument("--mesh", type=Path, help="Explicit normalized mesh for a single selected scan")
     parser.add_argument("--output", type=Path, help="Directory for per-scan JSON and summary.csv")
@@ -194,8 +188,15 @@ def main():
     scans = list(dict.fromkeys(args.scan or SCANS))
     if args.mesh and len(scans) != 1:
         parser.error("--mesh requires one -d scan")
-    args.gt = args.gt or args.data_root
-    out = args.output or Path("mesh_eval") / args.logdir / f"iteration_{args.iterations}"
+    args.gt = args.gt or Path(os.getenv("DTU_GT_ROOT", args.data_root))
+    experiment = Path(args.logdir)
+    if experiment.is_absolute() or ".." in experiment.parts:
+        parser.error("Expected a relative experiment directory")
+    tag = experiment / f"run{args.run}"
+    if args.model_root is None:
+        args.model_root = Path(os.getenv("DTU_OUTPUT_ROOT", "outputs/patch_rl")) / tag
+        args.logdir = ""
+    out = args.output or Path("mesh_eval/patch_rl") / tag / f"iteration_{args.iterations}"
     out.mkdir(parents=True, exist_ok=True)
     rows = []
     failed = []

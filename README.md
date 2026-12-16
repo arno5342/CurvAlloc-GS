@@ -1,74 +1,90 @@
-# Octree2DGS | 有限面片约束与分阶段几何优化
+# Octree2DGS · 有限面片与曲率引导的法线约束
 
-本分支提供基于 Octree 锚点与二维高斯圆盘的多视角表面重建实现。训练以有限面片作为局部几何参考，结合跨视角图像匹配、移动最小二乘估计（MLS）与二阶法线参考，约束圆盘的位置、朝向及局部覆盖。最后 5,000 步采用覆盖梯度限制与覆盖权重衰减（R+L）。
+本项目用八叉树锚点解码二维高斯圆盘，在 DTU 多视角图像上训练并重建表面。根目录的 [train_DTU.sh](train_DTU.sh) 负责批量调度，直接调用根目录的 [train.py](train.py) 完成训练。也可以使用 `bash run.sh`，它与 `train_DTU.sh` 是同一入口。
 
-[训练入口](speed_pilot/patch_rl/train.py) · [几何调度](speed_pilot/patch_rl/schedule.py) · [早期面片实验](speed_pilot/dtu_plane_coverage_full15_20261210/README.md) · [基础模型](README_baseline.md)
+## 1. 训练
 
-## 方法
+在项目根目录运行。先预览命令，再启动单个场景或批量任务。下列示例分别使用不同的实验名，避免覆盖已有目录。
 
-Octree 锚点通过多层感知机解码为有向二维高斯圆盘。可微光栅化提供颜色、深度及几何贡献统计。面片拟合采用几何可信度加权深度，可信贡献不超过累计不透明度 20% 的像素不参与拟合。
+```bash
+bash train_DTU.sh --gpu 2 -r 1 --plane_loss_interval 100 -l interval_100 --dry-run
 
-在局部深度反投影点集上使用 PCA 拟合有限面片。沿参考相机射线在相对深度区间 [0.95, 1.05] 内构造 17 个候选位置，以最多三个相邻训练视角的 7 × 7 采样网格计算归一化互相关（NCC）。通过可靠性检验的候选用于更新面片位置。拟合与纠错产生的监督目标停止梯度传播。
+# 训练 scan24，随后提取网格和评分
+bash train_DTU.sh --gpu 2 -d scan24 -r 1 --plane_loss_interval 100 -l single_24 --mode both
 
-圆盘到面片的约束包括中心到平面的归一化距离与法线偏差。反向覆盖约束在每个有效面片内取四个样本，以匹配圆盘的联合支持强度构造覆盖代理。该代理不包含深度排序或遮挡判断。具体实现见[覆盖损失](speed_pilot/patch_rl/source/plane_coverage_loss.py)、[跨视角 MLS](speed_pilot/patch_rl/mls_constraint.py) 与[二阶法线参考](speed_pilot/patch_rl/second_order_constraint.py)。
+# 后台依次训练 15 个场景
+nohup bash train_DTU.sh -r 1 --gpu 2 --plane_loss_interval 100 -l interval_100 > train_100.log 2>&1 &
+```
 
-### 训练阶段
+| 参数 | 默认值 | 用途 |
+| --- | --- | --- |
+| `--gpu` | 必填 | 使用一张指定的 GPU |
+| `-d` | 全部 15 个场景 | 可多次指定，如 `-d scan24 -d scan37` |
+| `-l` | 空 | 在输出根目录下增加一个实验目录 |
+| `--run` | 1 | 可选 1、2，控制相机抽样轮次 |
+| `-r` | -1 | 自动选择分辨率。1 为原始分辨率 |
+| `--iterations` | 40000 | 最终训练步数及网格导出步数 |
+| `--plane_loss_interval` | 5 | 面片、覆盖、MLS 和二阶法线损失共用步数间隔 |
+| `--lambda_dist` / `--lambda_normal` | 1000 / 0.05 | 2DGS 深度畸变与法线一致性权重 |
+| `--depth_ratio` | 1 | 训练时用于估算法线的深度，0 为期望深度，1 为中值深度 |
+| `--mode` | train | train 仅训练，eval 从已有模型提取网格并评分，both 依次完成三步 |
 
-| 迭代范围 | 优化策略 |
+旧位置参数格式 `bash train_DTU.sh 2 24 1 train` 依次指定 GPU、场景、轮次、模式。位置参数省略模式时默认 both。每次训练从头开始，已有场景目录会触发保护。变更实验名即可单独运行。复现间隔 1000 时须同时传入 `--plane_loss_interval 1000 -l interval_1000`，文件名不会改变训练设置。
+
+## 2. 网格导出与 DTU 评分
+
+```bash
+bash mesh.sh --gpu 2 -l interval_100
+bash mesh_eval.sh -l interval_100
+
+# 查看单个场景的误差点云
+bash mesh_eval.sh -l interval_100 -d scan24 --visualize
+```
+
+导出及评估沿用训练的 `-l`、`--run`、`--iterations` 和 `-d`。网格导出默认使用中值深度、训练图像掩码和分辨率为 1024 的 TSDF 融合，已有完整网格会被跳过。更改提取参数时应明确指定 `--overwrite`。评分使用后处理网格 `fuse_post.ply`，采样种子默认为 0。双向距离与其算术平均值均以毫米计，越低越好。
+
+| 产物 | 示例路径 |
 | --- | --- |
-| 1–20,000 | 光度监督与尺度正则化，按基础配置更新锚点集合。 |
-| 20,001–25,000 | 启用深度失真与相邻深度收敛，权重分别为 1000 和 7。面片监督从第 20,005 步起每 5 步计算一次，面片缓存刷新间隔为 200 步。 |
-| 25,001–30,000 | 固定锚点集合，根据第 25,000 步的几何统计决定是否保留相邻深度收敛。 |
-| 30,001–35,000 | 在粗搜索结果附近增加九个深度候选。若任一可比较邻近视角的 NCC 降幅超过 0.005，则拒绝该次细调。 |
-| 35,001–40,000 | R 限制覆盖项的直接梯度路径，仅保留圆盘中心梯度。L 将覆盖权重从 0.01 降至 0.005。 |
+| 模型与训练日志 | `outputs/patch_rl/interval_100/run1/scan24/` |
+| 最终高斯、MLP | `…/scan24/point_cloud/iteration_40000/` |
+| 网格 | `…/scan24/mesh/iteration_40000/{fuse.ply,fuse_post.ply}` |
+| 评分 | `mesh_eval/patch_rl/interval_100/run1/iteration_40000/scan24/results.json` |
+| 全部场景汇总 | `mesh_eval/patch_rl/interval_100/run1/iteration_40000/summary.csv` |
 
-面片距离、面片法线、跨视角 MLS 和二阶法线参考的权重依次为 0.03、0.001、0.01、0.001。R 仅作用于覆盖项，其他损失仍可更新尺度、旋转和不透明度。共享网络参数的变化也可能间接改变这些属性。
+单个或部分场景生成 `summary_24.csv` 等带场景编号的表格。未指定实验名时，路径中略去 `interval_100/`。如需指定现有模型的直接父目录，可用 `mesh.sh --output-root DIR` 或 `mesh_eval.sh --model-root DIR --output REPORT_DIR`，此时 DIR 直接包含各 scan 目录。
 
-### 相邻深度收敛的启用条件
+## 3. 方法与实现
 
-[二值判定](speed_pilot/patch_rl/binary_gate.py)使用第 23,000 步之后至第 25,000 步的 400 次面片统计。令 $N_t$ 为匹配圆盘数，$M_t$ 为有效覆盖面片数，$K_t$ 和 $Q_t$ 分别为获得支持的 MLS 查询数与总查询数，$\bar{l}$ 为锚点平均层级。
+- [训练调度](geometry/schedule.py) 在第 3001 步和 7001 步分别启用 [2DGS 深度畸变与法线一致性](utils/surfel_regularization.py)。启用后每步计算。
+- 第 20000 步后，在步数为面片间隔整数倍时执行 [有限面片拟合](geometry/plane_base.py) 和 [锚点匹配](geometry/patch_assignment.py)。采用 15 × 15 窗口、16 像素采样步长、最多 512 个面片和 4 个缓存视角。面片刷新至少相隔 200 步。
+- 中心距离与面片朝向权重分别为 0.03 和 0.001。[跨视角 MLS](geometry/mls_constraint.py) 权重为 0.01。[二阶法线约束](geometry/second_order_constraint.py) 权重为 0.001，根据邻近面片的法线变化估计局部曲率趋势，引导圆盘旋转。锚点增密使用梯度统计。
+- 第 30000 步后增加光度校验。第 35000 步后，[覆盖项](geometry/plane_coverage_loss.py) 权重从 0.01 降至 0.005，其梯度仅更新圆盘中心。
+- `schedule_config.json` 保存实际调度，`pilot_audit.json`、`mls_audit.json` 与 `second_order_audit.json` 分别记录面片匹配、MLS 和二阶法线计算情况。短于 20001 步的默认训练不会测试面片分支。
 
-$$
-S_{\mathrm{geo}}=\frac{\bar{l}}{4}\operatorname{median}_{t}\left(\frac{N_t K_t}{M_t Q_t}\right).
-$$
+## 4. 环境和构建
 
-当 $S_{\mathrm{geo}}\geq 0.867$ 时，后续相邻深度收敛权重保持为 7，否则设为 0。该阈值依据 DTU 实验确定，尚未验证其跨数据集适用性。训练时的判定只读取模型与训练视角统计。
-
-## 复现实验
-
-使用 Linux、Python 3.10、与 CUDA 工具链匹配的 PyTorch 及仓库基础训练环境。需安装 Open3D、SciPy、LPIPS、W&B 和 TensorBoard 等依赖。构建脚本复用仓库中的 CUDA 加速组件，并编译带有几何统计输出与对数半径梯度的专用光栅化器。所有命令均在仓库根目录执行。
+已配置的服务器可直接使用训练脚本。其他机器需要 Linux、NVIDIA GPU、与 PyTorch 匹配的 CUDA 编译工具链及 C++ 编译器。环境文件按 Python 3.10、PyTorch 2.10 和 CUDA 12.8 配置。
 
 ```bash
-bash speed_pilot/patch_rl/build.sh
-export DTU_DATA_ROOT=/path/to/DTU
-export DTU_GT_ROOT=/path/to/DTU_reference
-export DTU_OUTPUT_ROOT=outputs/patch_rl
-bash speed_pilot/patch_rl/run.sh 0 37 1 both
+git submodule update --init --recursive
+conda env create -f environment.yml
+conda activate plane-mieux-change
+export PYTHON="$(command -v python)"
+export CUDA_HOME=/usr/local/cuda-12.8
+export PATH="$CUDA_HOME/bin:$PATH"
+bash build.sh
 ```
 
-数据根目录应包含 `scan24` 等场景目录，参考数据根目录应包含 `ObsMask` 和 `Points/stl`。运行参数依次为 GPU 编号、场景编号、轮次和执行模式。支持 `train`、`eval` 和 `both`。训练入口拒绝覆盖已有模型目录，单独评估使用 `eval`。
+[构建脚本](build.sh) 检查 Simple-KNN，编译融合 SSIM、训练专用光栅器及渲染和网格导出所需的标准光栅器。渲染及图像质量评估入口为 [render.py](render.py) 和 [metrics.py](metrics.py)。首次计算 LPIPS 需要对应的预训练权重。
 
-两轮共用初始化流程和几何参数。第二轮在首次抽取相机前将 Python 随机种子重设为 1。为保留原始实验的执行条件，两轮的 `scan37` 均使用按有效偏移索引提取解码结果的路径，其余场景使用常规索引路径。GPU 并行归约可能引入数值差异。
+| 环境变量 | 用途 |
+| --- | --- |
+| `PYTHON` | 指定训练与构建解释器。训练脚本优先使用本机已有的 `plainoctree2dgs-mesh` 环境，未找到时使用当前 Python |
+| `MESH_PYTHON` | 单独指定网格提取与评估解释器，优先于 `PYTHON` |
+| `DTU_DATA_ROOT` | 包含 scan24 等目录的数据集根目录，本机默认 `/mnt/nvme1n1/zhutianchi/AD/dataset/DTU` |
+| `DTU_GT_ROOT` | 包含 Points/stl 和 ObsMask 的真值目录，默认同数据集根目录 |
+| `DTU_OUTPUT_ROOT` | 包含各实验目录的模型根目录，默认 `outputs/patch_rl` |
 
-以下命令在新的输出目录中依次运行全部场景。
+## 5. 相关实现与许可
 
-```bash
-set -e
-export DTU_OUTPUT_ROOT=outputs/patch_rl_full
-for run in 1 2; do
-  for scan in 24 37 40 55 63 65 69 83 97 105 106 110 114 118 122; do
-    bash speed_pilot/patch_rl/run.sh 0 "$scan" "$run" both
-  done
-done
-python speed_pilot/patch_rl/summarize.py "$DTU_OUTPUT_ROOT" > paired.csv
-```
-
-### 网格提取与评估
-
-使用第 40,000 步模型渲染中位深度并进行 TSDF 融合。体素尺寸为 0.004，符号距离截断值为 0.016，深度截断值为 3，均沿用重建坐标系。评分采用原始网格 `fuse.ply`，最大连通块网格 `fuse_post.ply` 不参与表中统计。采样种子固定为 0。
-
-[评分程序](utils/dtu_mesh_eval_extended.py)输出每个场景的 `results.json`。双向距离 `mean_d2s` 与 `mean_s2d` 的算术平均值为 `overall`，单位为毫米。汇总脚本从本地输出目录读取两轮结果，各场景等权。逐场景取优使用参考真值，仅用于分析重复训练的差异。
-
-## 相关实现与许可
-
-本项目采用 [2D Gaussian Splatting](https://github.com/hbb1/2d-gaussian-splatting)、[Surfel Rasterization](https://github.com/hbb1/diff-surfel-rasterization) 和 [Fused SSIM](https://github.com/rahul-goel/fused-ssim) 的相关实现。使用与分发须遵守仓库及各依赖的许可条款，专用光栅化器保留[原许可文件](speed_pilot/patch_rl/rasterizer_log/LICENSE.md)。
+项目使用 [Octree-GS](https://github.com/city-super/Octree-GS)、[2D Gaussian Splatting](https://github.com/hbb1/2d-gaussian-splatting)、[Surfel Rasterization](https://github.com/hbb1/diff-surfel-rasterization) 和 [Fused SSIM](https://github.com/rahul-goel/fused-ssim) 的相关实现。使用与分发须遵循 [项目许可](LICENSE.md)、[训练光栅器许可](rasterizer_log/LICENSE.md) 和 [Fused SSIM 许可](dependencies/fused-ssim/LICENSE)。

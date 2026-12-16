@@ -147,6 +147,22 @@ class OptimizationParams(ParamGroup):
 
         self.percent_dense = 0.01
         self.lambda_dssim = 0.2
+
+        # 2DGS DTU defaults. These are independent of the patch constraints.
+        self.lambda_dist = 1000.0
+        self.lambda_normal = 0.05
+        self.depth_ratio = 1.0
+        self.lambda_plane = 0.03
+        self.lambda_plane_normal = 0.001
+        self.plane_loss_start = 20001
+        self.plane_loss_interval = 5
+        self.plane_distance_interval = 1
+        self.plane_normal_interval = 1
+        self.plane_refresh_interval = 200
+        self.plane_loss_window = 15
+        self.plane_sample_stride = 16
+        self.plane_max_patches = 512
+        self.plane_cache_views = 4
         
         # for anchor densification
         self.start_stat = 500
@@ -162,6 +178,8 @@ class OptimizationParams(ParamGroup):
         self.densify_grad_threshold = 0.0002
 
         super().__init__(parser, "Optimization Parameters")
+        # Register integer options above, then inherit the shared interval when omitted.
+        parser.set_defaults(plane_distance_interval=None, plane_normal_interval=None)
 
 def get_combined_args(parser : ArgumentParser):
     cmdlne_string = sys.argv[1:]
